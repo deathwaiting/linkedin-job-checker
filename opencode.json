@@ -1,0 +1,34 @@
+{
+  "plugins": ["opencode-supermemory", "superpowers@git+https://github.com/obra/superpowers.git"],
+  "agents": {
+    "implementer": {
+      "mode": "subagent",
+      "model": "openrouter/z-ai/glm-5.3",
+      "description": "Implements one ticket via TDD in its own worktree."
+    },
+    "merger": {
+      "mode": "subagent",
+      "model": "openrouter/z-ai/glm-5.3",
+      "description": "Merges an implementer branch into the integration branch and verifies it."
+    },
+    "reviewer": {
+      "mode": "subagent",
+      "model": "openrouter/moonshotai/kimi-k2.7-code",
+      "description": "Reviews changes against coding standards and the originating spec."
+    }
+  },
+  "mcp": {
+    "supermemory-docs": {
+      "type": "remote",
+      "url": "https://supermemory.ai/docs/mcp",
+      "enabled": true
+    }
+  },
+  "compaction": {
+    "auto": true,
+    "keep": {
+      "tokens": 12000
+    },
+    "buffer": 15000
+  }
+}
