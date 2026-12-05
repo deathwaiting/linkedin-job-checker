@@ -367,6 +367,38 @@ def test_unknown_chat_ignored() -> None:
     assert session.requests == []  # no reply was even attempted
 
 
+def test_foreign_set_criteria_document_not_downloaded() -> None:
+    # Regression: the ownership gate must run BEFORE the document download,
+    # so a foreign chat's /set-criteria with an attached document causes no
+    # GetFile, no download, no extraction, no LLM call, and no store change.
+    store = _one_search_store()
+    before = store.list_searches()
+    session = MockedSession()
+    session.files["file-1"] = _docx_bytes(["hacker resume"])
+    bot = Bot(TOKEN, session=session)
+    llm = StubLLM(TranslatedStructure(regions=["Egypt"]))
+    dp = build_dispatcher(store, llm)
+    asyncio.run(
+        dp.feed_update(
+            bot,
+            make_update(
+                bot,
+                FOREIGN,
+                caption="/set-criteria go roles",
+                document={
+                    "file_id": "file-1",
+                    "file_unique_id": "file-1",
+                    "file_name": "resume.docx",
+                },
+            ),
+        )
+    )
+    assert session.requests == []  # no GetFile / download was attempted
+    assert llm.calls == []  # no extraction fed into a translation call
+    assert store.get_active_chat_id() == OWNER
+    assert store.list_searches() == before
+
+
 def test_dispatcher_start_replies_to_owner() -> None:
     store = SqliteStore(":memory:")
     session = MockedSession()

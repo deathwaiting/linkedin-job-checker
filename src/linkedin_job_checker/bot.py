@@ -43,7 +43,7 @@ UNKNOWN_SEARCH_TEXT = "Unknown job search id: {search_id}"
 EMPTY_SEARCHES_TEXT = "No job searches yet. Send /set-criteria to create some."
 
 
-def _is_owner(store: Store, chat_id: int) -> bool:
+def is_owner(store: Store, chat_id: int) -> bool:
     """Whether ``chat_id`` is the chat that owns this bot, if any does."""
     active = store.get_active_chat_id()
     return active is not None and active == chat_id
@@ -74,7 +74,7 @@ async def set_criteria_command(
     event loop and passed to the translator as extra context. A message
     with neither criteria text nor document gets a short usage hint.
     """
-    if not _is_owner(store, chat_id):
+    if not is_owner(store, chat_id):
         return None
     criteria = criteria_text.strip()
     resume_text = ""
@@ -94,7 +94,7 @@ async def set_criteria_command(
 
 def list_job_searches_command(store: Store, chat_id: int) -> str | None:
     """List every search with its id, state, and resolved parameters."""
-    if not _is_owner(store, chat_id):
+    if not is_owner(store, chat_id):
         return None
     searches = store.list_searches()
     if not searches:
@@ -120,7 +120,7 @@ async def set_job_search_keywords_command(
     store: Store, chat_id: int, args: str
 ) -> str | None:
     """Overwrite one search's keywords from ``<id> <key=value> ...`` args."""
-    if not _is_owner(store, chat_id):
+    if not is_owner(store, chat_id):
         return None
     parsed = _parse_keywords_args(args)
     if parsed is None:
@@ -174,7 +174,7 @@ def _search_exists(store: Store, search_id: str) -> bool:
 
 def cancel_job_search_command(store: Store, chat_id: int, search_id: str) -> str | None:
     """Disable one search, keeping its dedup history."""
-    if not _is_owner(store, chat_id):
+    if not is_owner(store, chat_id):
         return None
     if not search_id:
         return USAGE_CANCEL_TEXT
@@ -211,6 +211,10 @@ def build_dispatcher(store: Store, llm: Translator) -> Dispatcher:
         store: Store,
         llm: Translator,
     ) -> None:
+        # Ownership first: a foreign chat must not trigger the document
+        # download (GetFile) that precedes the command body's own guard.
+        if not is_owner(store, message.chat.id):
+            return
         resume_file = None
         if message.document is not None:
             resume_file = await download_resume(bot, message.document)
