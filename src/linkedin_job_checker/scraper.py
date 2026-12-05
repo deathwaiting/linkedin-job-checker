@@ -18,20 +18,24 @@ from jobspy import scrape_jobs as jobspy_scrape
 from linkedin_job_checker.async_boundary import run_blocking
 from linkedin_job_checker.parameters import SearchParameters
 
-#: Message fragments JobSpy uses for 429 / block / rate-limit failures.
+#: Message fragments that signal a genuine rate limit from JobSpy.
+#: Deliberately excludes a bare ``"blocked"``: a block can be geographic
+#: or content-related, and only a rate limit justifies scheduler backoff.
+#: (``"rate limit"`` also matches ``"rate limited"`` as a substring.)
 _RATE_LIMIT_MARKERS: tuple[str, ...] = (
     "429",
-    "blocked",
     "rate limit",
+    "rate limited",
     "too many requests",
 )
 
 
 class ScrapeRateLimited(Exception):
-    """A job board responded with 429 / a block / a rate limit.
+    """A job board answered with a 429 / rate limit.
 
     Raised — never swallowed — so the scheduler can back off before the
-    next poll.
+    next poll. Blocks without a rate-limit signal (geographic, content,
+    ...) deliberately do *not* map here.
     """
 
 
@@ -49,7 +53,11 @@ class JobPosting:
 
 
 def _is_rate_limited(message: str) -> bool:
-    """Whether ``message`` looks like a JobSpy 429/block/rate-limit report."""
+    """Whether ``message`` carries a genuine rate-limit signal.
+
+    A rate limit is a 429 / "rate limit(ed)" / "too many requests" — not
+    a bare ``"blocked"``, which may be a geographic or content block.
+    """
     lowered = message.lower()
     return any(marker in lowered for marker in _RATE_LIMIT_MARKERS)
 
@@ -94,9 +102,9 @@ def _to_posting(row: Mapping[str, object]) -> JobPosting:
 def _recorded_errors(df: object) -> list[str]:
     """Per-board error strings JobSpy records in ``DataFrame.attrs``.
 
-    JobSpy does not always *raise* on a 429/block — the LinkedIn scraper
+    JobSpy does not always *raise* on a 429 — the LinkedIn scraper
     records the failure in ``attrs["errors"]`` and returns partial
-    results — so those are surfaced here too.
+    results — so a recorded rate-limit signal is surfaced here too.
     """
     attrs = getattr(df, "attrs", None)
     errors = attrs.get("errors") if isinstance(attrs, dict) else None
@@ -113,8 +121,8 @@ async def scrape(params: SearchParameters) -> list[JobPosting]:
     for new results only.
 
     Raises:
-        ScrapeRateLimited: JobSpy hit a 429/block/rate limit — raised,
-            never swallowed, so the scheduler can back off.
+        ScrapeRateLimited: JobSpy hit a 429 / rate limit — raised, never
+            swallowed, so the scheduler can back off.
         Exception: anything else JobSpy raises propagates unchanged.
     """
     try:

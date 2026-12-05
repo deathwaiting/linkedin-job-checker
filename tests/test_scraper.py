@@ -126,13 +126,14 @@ def test_scrape_translates_429_raise_to_scrape_rate_limited(monkeypatch):
         asyncio.run(scrape(PARAMS))
 
 
-def test_scrape_translates_recorded_block_errors_to_scrape_rate_limited(monkeypatch):
-    # JobSpy 1.5 does not always raise on a block: the LinkedIn scraper
+def test_recorded_429_rate_limit_raises(monkeypatch):
+    # JobSpy 1.5 does not always raise on a 429: the LinkedIn scraper
     # records the error in DataFrame.attrs["errors"] and returns partial
-    # results. The adapter must still surface it as ScrapeRateLimited.
+    # results. A recorded rate-limit signal must still surface as
+    # ScrapeRateLimited.
     df = _fake_df()
     df.attrs = {
-        "errors": {"linkedin": "response status code 429 (blocked: use a proxy)"},
+        "errors": {"linkedin": "response status code 429: rate limit exceeded"},
         "warnings": {},
     }
     monkeypatch.setattr(scraper, "jobspy_scrape", lambda **kwargs: df)
@@ -151,3 +152,32 @@ def test_scrape_ignores_unrelated_recorded_errors(monkeypatch):
     postings = asyncio.run(scrape(PARAMS))
 
     assert [p.title for p in postings] == ["Senior Go Engineer", "Backend Engineer"]
+
+
+@pytest.mark.parametrize("message", ["geographic location blocked", "content blocked"])
+def test_recorded_blocked_without_rate_limit_does_not_raise(monkeypatch, message):
+    # Regression: a recorded error merely containing "blocked" is NOT a
+    # rate limit. Only genuine rate-limit signals (429 / rate limit /
+    # too many requests) may raise ScrapeRateLimited; other recorded
+    # errors are ignored like any non-fatal scrape error.
+    df = _fake_df()
+    df.attrs = {"errors": {"linkedin": message}, "warnings": {}}
+    monkeypatch.setattr(scraper, "jobspy_scrape", lambda **kwargs: df)
+
+    postings = asyncio.run(scrape(PARAMS))
+
+    assert [p.title for p in postings] == ["Senior Go Engineer", "Backend Engineer"]
+
+
+def test_raised_blocked_without_rate_limit_propagates_unwrapped(monkeypatch):
+    # Same rule on the raise path: a block carrying no rate-limit signal
+    # propagates unchanged instead of being wrapped into ScrapeRateLimited
+    # (which would trigger scheduler backoff for a non-rate-limit block).
+    def blocked(**kwargs):
+        raise ValueError("geographic location blocked")
+
+    monkeypatch.setattr(scraper, "jobspy_scrape", blocked)
+
+    with pytest.raises(ValueError, match="geographic location blocked") as excinfo:
+        asyncio.run(scrape(PARAMS))
+    assert not isinstance(excinfo.value, ScrapeRateLimited)
