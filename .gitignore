@@ -5,3 +5,5 @@ dist/
 .ruff_cache/
 .mypy_cache/
 .pytest_cache/
+.env
+docs/linked-in-checker-session.md
