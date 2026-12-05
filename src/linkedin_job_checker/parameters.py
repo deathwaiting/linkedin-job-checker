@@ -15,6 +15,13 @@ from dataclasses import dataclass
 from linkedin_job_checker.config import Config
 from linkedin_job_checker.models import TranslatedStructure
 
+#: Hard cap on searches materialized from one criteria. The cartesian
+#: product of regions × stacks × remote modes is unbounded in principle;
+#: a wild (or malicious) LLM translation must not fan the bot out into
+#: hundreds of scrapes. Identical parameter sets are de-duplicated first,
+#: so the cap is spent on genuinely distinct searches.
+MAX_SEARCHES = 10
+
 
 @dataclass
 class SearchParameters:
@@ -29,31 +36,53 @@ class SearchParameters:
     hours_old: int | None = None
 
 
+def _dedup_key(p: SearchParameters) -> tuple[object, ...]:
+    """A stable hashable key identifying one parameter set."""
+    return (
+        tuple(p.site_name),
+        p.search_term,
+        p.location,
+        p.job_type,
+        p.is_remote,
+        p.results_wanted,
+        p.hours_old,
+    )
+
+
 def materialize(s: TranslatedStructure, config: Config) -> list[SearchParameters]:
     """Expand ``s`` into one :class:`SearchParameters` per search combination.
 
     Iterates the cartesian product of regions × stacks × remote modes; an
     empty list counts as a single ``None`` pass, so a partial structure still
-    yields one search. Boards are clipped to the configured job sites (falling
-    back to ``config.job_sites`` when nothing overlaps), and ``search_term`` is
-    composed as ``seniority? title_hint|engineer stack?``.
+    yields one search. Identical parameter sets — e.g. ``hybrid`` and
+    ``onsite``, which both mean ``is_remote=False`` — are de-duplicated, and
+    the total is capped at :data:`MAX_SEARCHES` (the first combinations in
+    cartesian order win). Boards are clipped to the configured job sites
+    (falling back to ``config.job_sites`` when nothing overlaps), and
+    ``search_term`` is composed as ``seniority? title_hint|engineer stack?``.
     """
     boards = _clip_boards(s.boards, config.job_sites)
     params: list[SearchParameters] = []
+    seen: set[tuple[object, ...]] = set()
     for region in _passes(s.regions):
         for stack in _passes(s.stacks):
             for remote_mode in _passes(s.remote_modes):
-                params.append(
-                    SearchParameters(
-                        site_name=list(boards),
-                        search_term=_search_term(s.seniority, s.title_hint, stack),
-                        location=region or "",
-                        job_type=None,
-                        is_remote=(
-                            remote_mode is not None and remote_mode.lower() == "remote"
-                        ),
-                    )
+                candidate = SearchParameters(
+                    site_name=list(boards),
+                    search_term=_search_term(s.seniority, s.title_hint, stack),
+                    location=region or "",
+                    job_type=None,
+                    is_remote=(
+                        remote_mode is not None and remote_mode.lower() == "remote"
+                    ),
                 )
+                key = _dedup_key(candidate)
+                if key in seen:
+                    continue
+                seen.add(key)
+                params.append(candidate)
+                if len(params) >= MAX_SEARCHES:
+                    return params
     return params
 
 

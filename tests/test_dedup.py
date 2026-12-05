@@ -164,6 +164,44 @@ def test_judged_posting_is_not_rejudged_or_renotified_on_repoll() -> None:
     assert store.is_seen(search_id, "linkedin", "j-1") is True
 
 
+def test_overlapping_searches_notify_the_same_job_once() -> None:
+    """Cross-search dedup: two searches surfacing the same posting.
+
+    Overlapping searches (same region, neighboring stacks) re-surface the
+    same board job. The posting is judged and notified once — under the
+    first search — and every later search skips it, instead of
+    re-judging and re-notifying it per search.
+    """
+    store = SqliteStore(":memory:")
+    criteria_id = store.upsert_criteria(CRITERIA)
+    go_id = store.add_search(
+        criteria_id, SearchParameters(["linkedin"], "go", "Cairo")
+    )
+    golang_id = store.add_search(
+        criteria_id, SearchParameters(["linkedin"], "golang", "Cairo")
+    )
+    store.mark_polled(go_id)  # both searches were seeded by earlier polls
+    store.mark_polled(golang_id)
+    scraper = RecordingScraper([_posting("j-1")], [_posting("j-1")], [_posting("j-1")])
+    llm = RecordingJudge((True, "matches"))  # exactly one verdict allowed
+    notifier = RecordingNotifier()
+
+    _poll(store, scraper, llm, notifier, go_id)  # judges + notifies j-1
+    assert len(llm.calls) == 1
+    assert len(notifier.sent) == 1
+
+    # The overlapping search re-surfaces j-1: seen anywhere already, so it
+    # is skipped (no second judge call, no second notification) — and
+    # marked seen for this search so later polls skip it locally too.
+    _poll(store, scraper, llm, notifier, golang_id)
+    _poll(store, scraper, llm, notifier, golang_id)
+
+    assert len(llm.calls) == 1
+    assert len(notifier.sent) == 1
+    assert store.is_seen(golang_id, "linkedin", "j-1") is True
+    assert store.is_seen(go_id, "linkedin", "j-1") is True
+
+
 def test_same_id_on_a_new_board_is_judged_again() -> None:
     """The composite key end-to-end: same job id, different board."""
     store = SqliteStore(":memory:")

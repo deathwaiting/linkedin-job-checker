@@ -11,7 +11,7 @@ from linkedin_job_checker.config import Config
 from linkedin_job_checker.llm import LLMResponseError
 from linkedin_job_checker.notify import format_notification
 from linkedin_job_checker.parameters import SearchParameters
-from linkedin_job_checker.scheduler import poll_one, run
+from linkedin_job_checker.scheduler import _IDLE_SLEEP_SECONDS, poll_one, run
 from linkedin_job_checker.scraper import JobPosting, ScrapeRateLimited
 from linkedin_job_checker.searches import update_keywords
 from linkedin_job_checker.sqlite_store import SqliteStore
@@ -230,6 +230,80 @@ def test_empty_description_falls_back_to_title_and_company():
     assert notifier.sent == [format_notification(_posting(description=""))]
 
 
+def test_judge_failure_leaves_posting_unseen():
+    # Regression (LLM judge failure silently loses postings): a posting is
+    # marked seen only AFTER a successful judge. A judge that raises leaves
+    # it unseen, so the next poll judges and notifies it — it is never
+    # silently swallowed by the dedup table.
+    store = SqliteStore(":memory:")
+    search_id = _seed_search(store)
+    store.mark_polled(search_id)  # an earlier poll seeded the board
+    scraper = StubScraper([_posting()])
+    llm = FlakyJudge(bad_description="Go backend role")  # raises for j-1
+    notifier = StubNotifier()
+
+    with pytest.raises(LLMResponseError):
+        asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+
+    assert notifier.sent == []
+    assert store.is_seen(search_id, "linkedin", "j-1") is False  # not lost
+
+    # The retry with a healthy judge judges and notifies it exactly once.
+    retry_llm = StubJudge((True, "matches"))
+    asyncio.run(
+        poll_one(
+            store, StubScraper([_posting()]), retry_llm, notifier, search_id, CRITERIA
+        )
+    )
+    assert retry_llm.calls == [("Go backend role", CRITERIA)]
+    assert notifier.sent == [format_notification(_posting())]
+
+
+def test_empty_first_poll_does_not_count_as_seeded():
+    # Regression (partial first poll): an empty first scrape must not mark
+    # the search seeded — otherwise the next, fuller poll would judge and
+    # notify the whole board instead of seeding silently.
+    store = SqliteStore(":memory:")
+    search_id = _seed_search(store)
+    scraper = StubScraper([], [_posting("j-1"), _posting("j-2")])
+    llm = StubJudge()
+    notifier = StubNotifier()
+
+    asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+
+    assert store.has_polled(search_id) is False  # empty poll: not seeded
+
+    asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+
+    # The first non-empty poll seeds silently: no judge, no notify.
+    assert store.has_polled(search_id) is True
+    assert llm.calls == []
+    assert notifier.sent == []
+    assert store.is_seen(search_id, "linkedin", "j-1") is True
+    assert store.is_seen(search_id, "linkedin", "j-2") is True
+
+
+def test_failing_first_scrape_does_not_count_as_seeded():
+    # Same rule when the scrape fails outright: the poll never completed,
+    # so a later successful poll still seeds instead of notifying.
+    store = SqliteStore(":memory:")
+    search_id = _seed_search(store)
+    scraper = StubScraper(ValueError("jobspy exploded"), [_posting("j-1")])
+    llm = StubJudge()
+    notifier = StubNotifier()
+
+    with pytest.raises(ValueError, match="jobspy exploded"):
+        asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+    assert store.has_polled(search_id) is False
+
+    asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+
+    assert store.has_polled(search_id) is True
+    assert llm.calls == []
+    assert notifier.sent == []
+    assert store.is_seen(search_id, "linkedin", "j-1") is True
+
+
 def test_run_polls_jitters_and_notifies():
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
@@ -297,7 +371,91 @@ def test_rate_limited_search_backs_off_exponentially_without_notify():
     # the second doubles it — so the search is due only past start+4601.
     assert store.get_next_poll_due(start + 3 * base) == []
     assert search_id in store.get_next_poll_due(start + 3 * base + base * 2 + 1)
+    # Two idle sleeps (one per cycle transition) plus one pacing sleep
+    # per scrape: two scrapes happened, both rate-limited.
+    assert sleeps.count(_IDLE_SLEEP_SECONDS) == 2
+    paces = [s for s in sleeps if s != _IDLE_SLEEP_SECONDS]
+    assert len(paces) == 2
+    assert all(1.0 <= p <= 3.0 for p in paces)
+
+
+def test_failing_search_is_not_hot_retried(caplog):
+    # Regression (non-rate-limit failures hot-retry every 30s): a
+    # persistent failure — deterministic JobSpy ValueError, transient
+    # OpenRouter outage — used to leave the search due, re-scraping it
+    # every idle cycle forever. It must be backed off exponentially,
+    # like a rate limit.
+    store = SqliteStore(":memory:")
+    search_id = _seed_search(store)
+    store.mark_polled(search_id)
+    scraper = StubScraper(ValueError("jobspy exploded"), ValueError("jobspy exploded"))
+    llm = StubJudge()
+    notifier = StubNotifier()
+    sleeps: list[float] = []
+    stops = iter([False, False, True])  # three cycles
+    base = 20 * 60
+    start = 1_000.0
+    # Cycle 2 runs 30s later: the search must NOT be due (no hot retry).
+    # Cycle 3 runs past the first backoff window: it fails again.
+    times = iter([start, start + 31, start + base + 1_000])
+
+    with caplog.at_level("ERROR"):
+        asyncio.run(
+            run(
+                _config(),
+                store,
+                scraper,
+                llm,
+                notifier,
+                should_stop=lambda: next(stops),
+                now_fn=lambda: next(times),
+                sleep_fn=_recording_sleep(sleeps),
+            )
+        )
+
+    assert "jobspy exploded" in caplog.text
+    # No hot retry: only two scrapes happened across three cycles.
+    assert len(scraper.calls) == 2
+    # Two consecutive failures: one poll window of backoff, then two.
+    assert store.get_next_poll_due(start + base + 1_000) == []
+    assert search_id in store.get_next_poll_due(start + base + 1_000 + base * 2)
+
+
+def test_run_paces_scrapes_within_a_burst():
+    # A burst of due searches must not hit the boards back-to-back: every
+    # scrape is followed by a small random pause (1–3 seconds).
+    store = SqliteStore(":memory:")
+    criteria_id = store.upsert_criteria(CRITERIA)
+    a_id = store.add_search(criteria_id, SearchParameters(["linkedin"], "go", "Cairo"))
+    b_id = store.add_search(
+        criteria_id, SearchParameters(["linkedin"], "golang", "Cairo")
+    )
+    store.mark_polled(a_id)
+    store.mark_polled(b_id)
+    scraper = PerSearchScraper({"go": [], "golang": []})
+    llm = StubJudge()
+    notifier = StubNotifier()
+    sleeps: list[float] = []
+    stops = iter([True])  # stop after the first cycle
+
+    asyncio.run(
+        run(
+            _config(),
+            store,
+            scraper,
+            llm,
+            notifier,
+            should_stop=lambda: next(stops),
+            now_fn=lambda: 1_000.0,
+            sleep_fn=_recording_sleep(sleeps),
+        )
+    )
+
+    assert len(scraper.calls) == 2  # both due searches scraped, in one cycle
+    # One pacing sleep per scrape, each inside the 1–3s window.
     assert len(sleeps) == 2
+    assert all(1.0 <= p <= 3.0 for p in sleeps)
+    assert _IDLE_SLEEP_SECONDS not in sleeps  # stopped before the idle sleep
 
 
 def test_llm_error_for_one_search_does_not_kill_the_loop(caplog):
@@ -351,8 +509,11 @@ def test_llm_error_for_one_search_does_not_kill_the_loop(caplog):
     assert len(scraper.calls) == 2
     assert len(llm.calls) == 2
     assert notifier.sent == [format_notification(java_posting)]
-    # The healthy search was rescheduled; the failing one stays due.
-    assert store.get_next_poll_due(1_000.0) == [go_id]
+    # The healthy search was rescheduled with jitter. The failing one is
+    # no longer hot-retried every idle cycle: it is backed off one poll
+    # window, due again only past that.
+    assert store.get_next_poll_due(1_000.0) == []
+    assert go_id in store.get_next_poll_due(1_000.0 + 20 * 60)
 
 
 def test_keyword_edit_drives_next_scrape_without_renotifying():
@@ -409,11 +570,12 @@ def test_bot_send_error_does_not_kill_the_loop():
         )
     )
 
-    # The notification send failed, but the loop lived on: the posting was
-    # judged and marked seen (before the send), so it can never be
-    # re-notified. The search stays due — poll_one aborted before the
-    # reschedule touch — and the already-seen posting makes the retry a
-    # harmless no-op.
+    # The notification send failed, but the loop lived on: the posting
+    # was judged and marked seen before the send, so it can never be
+    # re-notified (at-most-once — that one message is lost). The search
+    # is backed off one poll window instead of staying due: no hot
+    # retry, and the next poll's already-seen check makes it a no-op.
     assert len(llm.calls) == 1
     assert store.is_seen(search_id, "linkedin", "j-1") is True
-    assert store.get_next_poll_due(1_000.0) == [search_id]
+    assert store.get_next_poll_due(1_000.0) == []
+    assert search_id in store.get_next_poll_due(1_000.0 + 20 * 60)

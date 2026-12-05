@@ -95,6 +95,16 @@ class Store(Protocol):
         """Whether ``board``/``board_job_id`` was already seen for the search."""
         ...
 
+    def is_seen_anywhere(self, board: str, board_job_id: str) -> bool:
+        """Whether ``board``/``board_job_id`` was seen under *any* search.
+
+        Cross-search dedup: overlapping searches surface the same board
+        job, and it must be judged and notified once — not once per
+        search. Callers still mark it seen per search
+        (:meth:`mark_seen`) so each search skips it locally too.
+        """
+        ...
+
     def mark_seen(self, search_id: str, board: str, board_job_id: str) -> None:
         """Record ``board``/``board_job_id`` as seen (idempotent)."""
         ...

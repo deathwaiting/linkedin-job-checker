@@ -87,6 +87,22 @@ def test_is_seen_and_mark_seen_dedup(tmp_path):
     assert store.is_seen(other, "linkedin", "j-1") is False
 
 
+def test_is_seen_anywhere_spans_searches(tmp_path):
+    store = SqliteStore(str(tmp_path / "t.db"))
+    cid = store.upsert_criteria("go roles")
+    sid_a = store.add_search(cid, SearchParameters(["linkedin"], "go", "Cairo"))
+    sid_b = store.add_search(cid, SearchParameters(["linkedin"], "golang", "Cairo"))
+    assert store.is_seen_anywhere("linkedin", "j-1") is False
+    store.mark_seen(sid_a, "linkedin", "j-1")
+    # Per-search dedup stays scoped to its own search...
+    assert store.is_seen(sid_b, "linkedin", "j-1") is False
+    # ...while cross-search dedup sees the job under any search.
+    assert store.is_seen_anywhere("linkedin", "j-1") is True
+    # The composite key applies here too: another board or id stays unseen.
+    assert store.is_seen_anywhere("bayt", "j-1") is False
+    assert store.is_seen_anywhere("linkedin", "j-2") is False
+
+
 def test_cancel_search_disables(tmp_path):
     store = SqliteStore(str(tmp_path / "t.db"))
     cid = store.upsert_criteria("go roles")

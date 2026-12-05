@@ -5,6 +5,7 @@ import io
 import json
 import sqlite3
 import time
+import urllib.error
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from aiogram.types import Document, File, Update
 from docx import Document as DocxDocument
 
 from linkedin_job_checker.bot import (
+    EMPTY_SEARCHES_TEXT,
     build_dispatcher,
     cancel_job_search_command,
     download_resume,
@@ -24,6 +26,7 @@ from linkedin_job_checker.bot import (
     set_job_search_keywords_command,
     start_command,
 )
+from linkedin_job_checker.llm import LLMResponseError
 from linkedin_job_checker.models import TranslatedStructure
 from linkedin_job_checker.parameters import SearchParameters
 from linkedin_job_checker.sqlite_store import SqliteStore
@@ -99,6 +102,17 @@ class MockedSession(BaseSession):
     ) -> Any:
         content = self._served[url.rsplit("/", 1)[-1]]
         yield content
+
+
+class FailingDownloadSession(MockedSession):
+    """Session whose GetFile (the resume download) always fails."""
+
+    async def make_request(
+        self, bot: Bot, method: TelegramMethod[Any], timeout: int | None = None
+    ) -> Any:
+        if isinstance(method, GetFile):
+            raise OSError("telegram file download failed")
+        return await super().make_request(bot, method, timeout=timeout)
 
 
 def make_update(
@@ -221,6 +235,46 @@ def test_set_criteria_usage_hint_without_text_or_document() -> None:
     assert len(store.list_searches()) == 1  # nothing was created
 
 
+def test_set_criteria_llm_failure_gets_friendly_reply() -> None:
+    # Regression (no friendly Telegram error for LLM failures): the
+    # translator retries once itself; a persistently bad response must
+    # surface as a short friendly reply — not silence — and create no
+    # searches.
+    store = _one_search_store()
+
+    class ExplodingLLM:
+        async def translate(
+            self, criteria: str, resume: str | None
+        ) -> TranslatedStructure:
+            raise LLMResponseError("translate: no valid TranslatedStructure")
+
+    reply = asyncio.run(
+        set_criteria_command(store, ExplodingLLM(), OWNER, "go roles", None)
+    )
+    assert reply is not None
+    assert "rephrase" in reply.lower()
+    assert len(store.list_searches()) == 1  # nothing was created
+
+
+def test_set_criteria_network_failure_gets_friendly_reply() -> None:
+    # An OpenRouter/network outage raises URLError (an OSError) out of
+    # the translator: same short friendly reply, nothing created.
+    store = _one_search_store()
+
+    class DownLLM:
+        async def translate(
+            self, criteria: str, resume: str | None
+        ) -> TranslatedStructure:
+            raise urllib.error.URLError("openrouter unreachable")
+
+    reply = asyncio.run(
+        set_criteria_command(store, DownLLM(), OWNER, "go roles", None)
+    )
+    assert reply is not None
+    assert "rephrase" in reply.lower()
+    assert len(store.list_searches()) == 1
+
+
 def test_set_criteria_from_foreign_chat_is_ignored() -> None:
     store = _one_search_store()
     llm = StubLLM(TranslatedStructure(regions=["Egypt"]))
@@ -237,30 +291,83 @@ def test_set_criteria_from_foreign_chat_is_ignored() -> None:
 def test_list_job_searches_lists_ids_and_params() -> None:
     store = _one_search_store()
     reply = list_job_searches_command(store, OWNER)
-    assert reply is not None
+    assert reply != []
+    text = "\n".join(reply)
     search = store.list_searches()[0]
-    assert search.id in reply
-    assert "go engineer" in reply
-    assert "Egypt" in reply
-    assert "linkedin" in reply
+    assert search.id in text
+    assert "go engineer" in text
+    assert "Egypt" in text
+    assert "linkedin" in text
 
 
 def test_list_job_searches_marks_cancelled_and_empty_states() -> None:
     empty = SqliteStore(":memory:")
     asyncio.run(start_command(empty, OWNER))
     empty_reply = list_job_searches_command(empty, OWNER)
-    assert empty_reply is not None
+    assert empty_reply == [EMPTY_SEARCHES_TEXT]
     store = _one_search_store()
     search_id = store.list_searches()[0].id
     store.cancel_search(search_id)
     reply = list_job_searches_command(store, OWNER)
-    assert reply is not None
-    assert "cancel" in reply.lower()
+    assert reply != []
+    assert "cancel" in "\n".join(reply).lower()
 
 
 def test_list_job_searches_from_foreign_chat_is_ignored() -> None:
     store = _one_search_store()
-    assert list_job_searches_command(store, FOREIGN) is None
+    assert list_job_searches_command(store, FOREIGN) == []
+
+
+def test_list_job_search_chunks_long_lists() -> None:
+    # Regression (/list-job-search can exceed Telegram's 4096-char
+    # limit): a long search list is packed into several messages, each
+    # within the limit, with no search lost or cut in half.
+    store = SqliteStore(":memory:")
+    asyncio.run(start_command(store, OWNER))
+    cid = store.upsert_criteria("many roles")
+    for i in range(300):
+        store.add_search(
+            cid,
+            SearchParameters(["linkedin", "indeed"], f"go engineer {i}", "Cairo"),
+        )
+
+    reply = list_job_searches_command(store, OWNER)
+
+    assert len(reply) > 1  # 300 searches cannot fit one message
+    assert all(1 <= len(text) <= 4096 for text in reply)
+    assert "300 job searches:" in reply[0]
+    # Nothing is lost or split mid-id: every search id sits intact in a
+    # message (ids are hex, so they contain no newline).
+    ids = [search.id for search in store.list_searches()]
+    assert all(search_id in "\n".join(reply) for search_id in ids)
+    # No chunk boundary ever falls inside a search block: every message
+    # but the last ends with a complete block (its last line).
+    assert all(
+        text.rsplit("\n", 1)[-1].startswith("  job_type:")
+        for text in reply[:-1]
+    )
+
+
+def test_dispatcher_list_job_search_sends_every_chunk() -> None:
+    # The handler wiring: every chunk of a long list goes out as its own
+    # Telegram message.
+    store = SqliteStore(":memory:")
+    asyncio.run(start_command(store, OWNER))
+    cid = store.upsert_criteria("many roles")
+    for i in range(300):
+        store.add_search(
+            cid,
+            SearchParameters(["linkedin", "indeed"], f"go engineer {i}", "Cairo"),
+        )
+    session = MockedSession()
+    bot = Bot(TOKEN, session=session)
+    dp = build_dispatcher(store, StubLLM())
+
+    asyncio.run(dp.feed_update(bot, make_update(bot, OWNER, text="/list-job-search")))
+
+    replies = [r for r in session.requests if isinstance(r, SendMessage)]
+    assert len(replies) == len(list_job_searches_command(store, OWNER))
+    assert all(1 <= len(r.text or "") <= 4096 for r in replies)
 
 
 # --- /set-job-search-keywords -----------------------------------------------
@@ -495,6 +602,37 @@ def test_dispatcher_set_criteria_with_document() -> None:
     assert llm.calls == [("go roles", "Golang engineer")]
     assert len(store.list_searches()) == 1
     assert any(isinstance(request, SendMessage) for request in session.requests)
+
+
+def test_dispatcher_set_criteria_download_failure_gets_friendly_reply() -> None:
+    # Regression (download failures were silent): a Telegram download
+    # error must not kill the handler — the owner gets one short
+    # friendly reply instead of nothing.
+    store = _one_search_store()
+    session = FailingDownloadSession()
+    bot = Bot(TOKEN, session=session)
+    dp = build_dispatcher(store, StubLLM())
+
+    asyncio.run(
+        dp.feed_update(
+            bot,
+            make_update(
+                bot,
+                OWNER,
+                caption="/set-criteria go roles",
+                document={
+                    "file_id": "file-1",
+                    "file_unique_id": "file-1",
+                    "file_name": "resume.docx",
+                },
+            ),
+        )
+    )
+
+    replies = [r for r in session.requests if isinstance(r, SendMessage)]
+    assert len(replies) == 1
+    assert "resume" in (replies[0].text or "").lower()
+    assert len(store.list_searches()) == 1  # nothing was created
 
 
 def test_download_resume_returns_filename_and_bytes() -> None:

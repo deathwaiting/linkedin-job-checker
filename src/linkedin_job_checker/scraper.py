@@ -9,14 +9,18 @@ event loop) and folds the pandas ``DataFrame`` it returns into plain
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from jobspy import scrape_jobs as jobspy_scrape
 
 from linkedin_job_checker.async_boundary import run_blocking
 from linkedin_job_checker.parameters import SearchParameters
+
+logger = logging.getLogger(__name__)
 
 #: Message fragments that signal a genuine rate limit from JobSpy.
 #: Deliberately excludes a bare ``"blocked"``: a block can be geographic
@@ -28,6 +32,21 @@ _RATE_LIMIT_MARKERS: tuple[str, ...] = (
     "rate limited",
     "too many requests",
 )
+
+#: JobSpy's Indeed scraper selects a *country* domain, not a free-form
+#: location — ``country_indeed`` defaults to ``"usa"``, so a search scoped
+#: to Egypt would scrape US listings unless the country is passed too.
+#: This maps the regions this bot is used with onto JobSpy's country
+#: slugs (case-insensitively); an unmapped region is left to JobSpy's own
+#: default rather than guessed at.
+_INDEED_COUNTRIES: dict[str, str] = {
+    "egypt": "egypt",
+    "saudi arabia": "saudi arabia",
+    "uae": "united arab emirates",
+    "united arab emirates": "united arab emirates",
+    "kuwait": "kuwait",
+    "qatar": "qatar",
+}
 
 
 class ScrapeRateLimited(Exception):
@@ -113,30 +132,44 @@ def _recorded_errors(df: object) -> list[str]:
     return [str(message) for message in errors.values()]
 
 
+def _country_indeed(location: str) -> str | None:
+    """The JobSpy Indeed-country slug for ``location``, when it is known.
+
+    Matching is case-insensitive on the trimmed location; ``None`` means
+    the region has no known mapping and JobSpy's own default applies.
+    """
+    return _INDEED_COUNTRIES.get(location.strip().lower())
+
+
 async def scrape(params: SearchParameters) -> list[JobPosting]:
     """Run one JobSpy search off the event loop; map rows to ``JobPosting``s.
 
     Descriptions are not fetched at search time
     (``linkedin_fetch_description=False``); they are fetched separately,
-    for new results only.
+    for new results only. For Indeed, the search's location is translated
+    into a ``country_indeed`` slug where one is known, so the region
+    actually scopes the scrape.
 
     Raises:
         ScrapeRateLimited: JobSpy hit a 429 / rate limit — raised, never
             swallowed, so the scheduler can back off.
         Exception: anything else JobSpy raises propagates unchanged.
     """
+    scrape_kwargs: dict[str, Any] = {
+        "site_name": params.site_name,
+        "search_term": params.search_term,
+        "location": params.location,
+        "job_type": params.job_type,
+        "is_remote": params.is_remote,
+        "results_wanted": params.results_wanted,
+        "hours_old": params.hours_old,
+        "linkedin_fetch_description": False,
+    }
+    country_indeed = _country_indeed(params.location)
+    if country_indeed is not None:
+        scrape_kwargs["country_indeed"] = country_indeed
     try:
-        df = await run_blocking(
-            jobspy_scrape,
-            site_name=params.site_name,
-            search_term=params.search_term,
-            location=params.location,
-            job_type=params.job_type,
-            is_remote=params.is_remote,
-            results_wanted=params.results_wanted,
-            hours_old=params.hours_old,
-            linkedin_fetch_description=False,
-        )
+        df = await run_blocking(jobspy_scrape, **scrape_kwargs)
     except Exception as exc:
         if _is_rate_limited(str(exc)):
             raise ScrapeRateLimited(str(exc)) from exc
@@ -145,6 +178,9 @@ async def scrape(params: SearchParameters) -> list[JobPosting]:
     for message in _recorded_errors(df):
         if _is_rate_limited(message):
             raise ScrapeRateLimited(message)
+        # Non-fatal board errors (JobSpy records them and still returns
+        # rows) must not raise — but never pass silently either.
+        logger.warning("jobspy recorded a non-fatal scrape error: %s", message)
 
     records = df.to_dict("records")
     return [_to_posting(row) for row in records]

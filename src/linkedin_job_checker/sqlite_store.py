@@ -206,6 +206,20 @@ class SqliteStore(Store):
             ).fetchone()
         return row is not None
 
+    def is_seen_anywhere(self, board: str, board_job_id: str) -> bool:
+        """Whether ``(board, board_job_id)`` is in *any* search's dedup table.
+
+        The composite key still applies: the same id on another board, or
+        another id on the same board, is a different posting and stays
+        unseen.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM jobs WHERE board = ? AND board_job_id = ?",
+                (board, board_job_id),
+            ).fetchone()
+        return row is not None
+
     def mark_seen(self, search_id: str, board: str, board_job_id: str) -> None:
         """Insert the dedup key, keeping any existing row (and its suitability)."""
         with self._lock, self._conn:

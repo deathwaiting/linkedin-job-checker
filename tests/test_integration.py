@@ -83,16 +83,20 @@ class StubBot:
         self.sent.append(text)
 
 
-def _posting() -> JobPosting:
-    """The one new job that appears on the board between polls."""
+def _posting(
+    job_id: str = "java-42",
+    title: str = "Java Backend Engineer",
+    description: str = "Hybrid Java backend role in Cairo.",
+) -> JobPosting:
+    """A job on the board; the defaults are the one that appears between polls."""
     return JobPosting(
         board="linkedin",
-        board_job_id="java-42",
-        title="Java Backend Engineer",
+        board_job_id=job_id,
+        title=title,
         company="Acme",
-        job_url="https://jobs.example/java-42",
+        job_url=f"https://jobs.example/{job_id}",
         company_url="https://acme.example",
-        description="Hybrid Java backend role in Cairo.",
+        description=description,
     )
 
 
@@ -125,7 +129,11 @@ def test_end_to_end_new_posting_notified() -> None:
     criteria_text = store.get_criteria_text(searches[0].criteria_id)
     assert criteria_text == CRITERIA
 
-    # Poll 1: the board is empty, so the first poll only seeds it.
+    # Poll 1: the board already carries one posting, so the first poll
+    # only seeds it — recorded seen, never judged, never notified.
+    scraper.board = [
+        _posting("java-41", "Java Engineer", "An older Java role already on the board.")
+    ]
     asyncio.run(poll_one(store, scraper, llm, bot, search_id, criteria_text))
     assert store.has_polled(search_id) is True
     assert llm.judge_calls == []
@@ -138,7 +146,12 @@ def test_end_to_end_new_posting_notified() -> None:
     assert scraper.calls[0].is_remote is False
 
     # A new job appears on the board; poll 2 judges it and notifies once.
-    scraper.board = [_posting()]
+    scraper.board = [
+        _posting(
+            "java-41", "Java Engineer", "An older Java role already on the board."
+        ),
+        _posting(),
+    ]
     asyncio.run(poll_one(store, scraper, llm, bot, search_id, criteria_text))
     assert llm.judge_calls == [("Hybrid Java backend role in Cairo.", CRITERIA)]
     assert bot.sent == [format_notification(_posting())]

@@ -1,6 +1,7 @@
 """Tests for the JobSpy scraper adapter."""
 
 import asyncio
+import dataclasses
 
 import pandas as pd
 import pytest
@@ -27,6 +28,9 @@ EXPECTED_KWARGS = {
     "is_remote": True,
     "results_wanted": 25,
     "hours_old": 72,
+    # Indeed filters by country, not free-form location: derived from the
+    # region so an Egypt-scoped search does not scrape US listings.
+    "country_indeed": "egypt",
     "linkedin_fetch_description": False,
 }
 
@@ -140,6 +144,67 @@ def test_recorded_429_rate_limit_raises(monkeypatch):
 
     with pytest.raises(ScrapeRateLimited, match="429"):
         asyncio.run(scrape(PARAMS))
+
+
+@pytest.mark.parametrize(
+    ("location", "country"),
+    [
+        ("Egypt", "egypt"),
+        ("EGYPT", "egypt"),
+        ("  Egypt ", "egypt"),
+        ("Saudi Arabia", "saudi arabia"),
+        ("UAE", "united arab emirates"),
+        ("United Arab Emirates", "united arab emirates"),
+        ("Kuwait", "kuwait"),
+        ("Qatar", "qatar"),
+    ],
+)
+def test_scrape_passes_indeed_country_derived_from_location(
+    monkeypatch, location, country
+):
+    # Regression (Indeed searches ignored the region): JobSpy's Indeed
+    # scraper picks a country domain and defaults to "usa", so the
+    # search's region is translated into a JobSpy country slug.
+    captured = {}
+
+    def fake_scrape(**kwargs):
+        captured.update(kwargs)
+        return _fake_df()
+
+    monkeypatch.setattr(scraper, "jobspy_scrape", fake_scrape)
+    params = dataclasses.replace(PARAMS, location=location)
+    asyncio.run(scrape(params))
+    assert captured["country_indeed"] == country
+
+
+def test_scrape_unmapped_location_leaves_country_to_jobspy_default(monkeypatch):
+    # A region with no known Indeed country mapping is passed through
+    # untouched: JobSpy's own "usa" default applies.
+    captured = {}
+
+    def fake_scrape(**kwargs):
+        captured.update(kwargs)
+        return _fake_df()
+
+    monkeypatch.setattr(scraper, "jobspy_scrape", fake_scrape)
+    params = dataclasses.replace(PARAMS, location="Japan")
+    asyncio.run(scrape(params))
+    assert "country_indeed" not in captured
+
+
+def test_scrape_logs_recorded_non_rate_limit_errors(monkeypatch, caplog):
+    # Regression (silent per-board failures): JobSpy records non-fatal
+    # board errors in attrs["errors"] and still returns rows. They must
+    # not raise, but they must be logged so the failure is visible.
+    df = _fake_df()
+    df.attrs = {"errors": {"indeed": "failed to parse salary"}, "warnings": {}}
+    monkeypatch.setattr(scraper, "jobspy_scrape", lambda **kwargs: df)
+
+    with caplog.at_level("WARNING"):
+        postings = asyncio.run(scrape(PARAMS))
+
+    assert "failed to parse salary" in caplog.text
+    assert [p.title for p in postings] == ["Senior Go Engineer", "Backend Engineer"]
 
 
 def test_scrape_ignores_unrelated_recorded_errors(monkeypatch):

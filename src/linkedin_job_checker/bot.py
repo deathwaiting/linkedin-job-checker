@@ -3,10 +3,11 @@
 The command bodies are plain ``(store, ...)`` functions — free of aiogram
 types — so they are unit-testable without a Telegram server. The
 single-user rule is enforced inside every command body: each takes the
-sender's ``chat_id`` and returns ``None`` (meaning "ignore this message,
-send nothing") whenever the sender is not the registered owner.
-:func:`build_dispatcher` wires the bodies into an aiogram ``Dispatcher``
-and :func:`build_bot` additionally constructs the ``Bot``.
+sender's ``chat_id`` and returns either an ignorable empty result
+(``None``, or ``[]`` from :func:`list_job_searches_command`) whenever
+the sender is not the registered owner. :func:`build_dispatcher` wires
+the bodies into an aiogram ``Dispatcher`` and :func:`build_bot`
+additionally constructs the ``Bot``.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from aiogram.types import Document, Message
 
 from linkedin_job_checker.async_boundary import run_blocking
 from linkedin_job_checker.config import Config
+from linkedin_job_checker.llm import LLMResponseError
 from linkedin_job_checker.resume import extract_resume_text
 from linkedin_job_checker.searches import (
     Translator,
@@ -37,10 +39,28 @@ WELCOME_TEXT = (
 #: Short reply when the already-active owner re-sends /start.
 ALREADY_REGISTERED_TEXT = "You are already registered."
 
+#: Short friendly replies for failed /set-criteria attempts: the LLM
+#: (after its own retry) or the network made the criteria unusable, and
+#: a resume that cannot be downloaded is unusable too. Better one short
+#: reply than silence.
+CRITERIA_FAILED_TEXT = (
+    "Couldn't interpret your criteria — please rephrase and try again."
+)
+RESUME_DOWNLOAD_FAILED_TEXT = (
+    "Couldn't download the attached resume — please send it again."
+)
+
 #: Reply shapes for the empty/invalid argument cases.
 USAGE_CANCEL_TEXT = "Usage: /cancel-job-search <search-id>"
 UNKNOWN_SEARCH_TEXT = "Unknown job search id: {search_id}"
 EMPTY_SEARCHES_TEXT = "No job searches yet. Send /set-criteria to create some."
+
+#: Telegram's hard limit on one message's length; a longer /list-job-search
+#: report is packed into several messages instead of being rejected.
+_MAX_MESSAGE_LEN = 4096
+
+#: Appended when a single oversized block had to be cut to fit.
+_ELLIPSIS = "…"
 
 
 def is_owner(store: Store, chat_id: int) -> bool:
@@ -72,35 +92,77 @@ async def set_criteria_command(
 
     ``resume_file`` is ``(filename, bytes)``; its text is extracted off the
     event loop and passed to the translator as extra context. A message
-    with neither criteria text nor document gets a short usage hint.
+    with neither criteria text nor document gets a short usage hint. A
+    translation failure — the LLM returned garbage twice
+    (:class:`~linkedin_job_checker.llm.LLMResponseError`) or OpenRouter is
+    unreachable (HTTP/URL errors) — leaves nothing created and gets a
+    short friendly reply instead of silence.
     """
     if not is_owner(store, chat_id):
         return None
-    criteria = criteria_text.strip()
-    resume_text = ""
-    if resume_file is not None:
-        filename, data = resume_file
-        resume_text = await run_blocking(extract_resume_text, filename, data)
-    if not criteria and not resume_text:
-        return (
-            "Send /set-criteria <criteria>, optionally with a resume "
-            "document attached to the same message."
+    try:
+        criteria = criteria_text.strip()
+        resume_text = ""
+        if resume_file is not None:
+            filename, data = resume_file
+            resume_text = await run_blocking(extract_resume_text, filename, data)
+        if not criteria and not resume_text:
+            return (
+                "Send /set-criteria <criteria>, optionally with a resume "
+                "document attached to the same message."
+            )
+        search_ids = await create_searches_from_criteria(
+            store, llm, criteria, resume_text or None
         )
-    search_ids = await create_searches_from_criteria(
-        store, llm, criteria, resume_text or None
-    )
+    except (LLMResponseError, OSError):
+        # ``translate`` already retried once on a bad response, so this is
+        # a persistent failure or an outage: friendly reply, nothing lost.
+        return CRITERIA_FAILED_TEXT
     return f"Created {len(search_ids)} job searches."
 
 
-def list_job_searches_command(store: Store, chat_id: int) -> str | None:
-    """List every search with its id, state, and resolved parameters."""
+def list_job_searches_command(store: Store, chat_id: int) -> list[str]:
+    """List every search with its id, state, and resolved parameters.
+
+    The report is packed into one or more messages, each within
+    Telegram's 4096-character limit, so a long search list is delivered
+    in full — as several messages — instead of being rejected or
+    truncated. A search block is never cut in half (a single oversized
+    block is hard-truncated with an ellipsis so the message still fits).
+    """
     if not is_owner(store, chat_id):
-        return None
+        return []
     searches = store.list_searches()
     if not searches:
-        return EMPTY_SEARCHES_TEXT
-    blocks = [_format_search(search) for search in searches]
-    return "\n".join([f"{len(searches)} job searches:", *blocks])
+        return [EMPTY_SEARCHES_TEXT]
+    blocks = [f"{len(searches)} job searches:"]
+    blocks += [_format_search(search) for search in searches]
+    return _pack_blocks(blocks, _MAX_MESSAGE_LEN)
+
+
+def _pack_blocks(blocks: list[str], limit: int) -> list[str]:
+    """Greedily pack ``blocks`` into messages of at most ``limit`` chars.
+
+    Blocks are joined with newlines; a block is never split across
+    messages, and a single block longer than ``limit`` is hard-truncated
+    (with a trailing ellipsis) so every message always fits.
+    """
+    messages: list[str] = []
+    current: list[str] = []
+    used = 0
+    for block in blocks:
+        if len(block) + len(_ELLIPSIS) > limit:
+            block = block[: limit - len(_ELLIPSIS)] + _ELLIPSIS
+        cost = len(block) + (1 if current else 0)  # the "\n" separator
+        if current and used + cost > limit:
+            messages.append("\n".join(current))
+            current, used = [], 0
+            cost = len(block)
+        current.append(block)
+        used += cost
+    if current:
+        messages.append("\n".join(current))
+    return messages
 
 
 def _format_search(search: Search) -> str:
@@ -227,7 +289,13 @@ def build_dispatcher(store: Store, llm: Translator) -> Dispatcher:
             return
         resume_file = None
         if message.document is not None:
-            resume_file = await download_resume(bot, message.document)
+            try:
+                resume_file = await download_resume(bot, message.document)
+            except Exception:
+                # A Telegram download failure (network, API, decode) must
+                # not kill the handler — the owner gets a friendly reply.
+                await message.answer(RESUME_DOWNLOAD_FAILED_TEXT)
+                return
         reply = await set_criteria_command(
             store, llm, message.chat.id, command.args or "", resume_file
         )
@@ -236,9 +304,8 @@ def build_dispatcher(store: Store, llm: Translator) -> Dispatcher:
 
     @dp.message(Command("list-job-search"))
     async def list_handler(message: Message, store: Store) -> None:
-        reply = list_job_searches_command(store, message.chat.id)
-        if reply is not None:
-            await message.answer(reply)
+        for text in list_job_searches_command(store, message.chat.id):
+            await message.answer(text)
 
     @dp.message(Command("set-job-search-keywords"))
     async def set_keywords_handler(

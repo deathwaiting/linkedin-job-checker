@@ -1,9 +1,12 @@
 """Poll scheduler: turn due searches into judged, notified job postings.
 
 :func:`poll_one` runs one search end to end — scrape, dedup against the
-store, judge the new postings, notify on matches — while :func:`run` is
-the long-lived loop that keeps every enabled search on its own jittered
-schedule, backing off exponentially when a board rate-limits us.
+store (this search *and* every other, so overlapping searches notify a
+job once), judge the new postings, notify on matches — while
+:func:`run` is the long-lived loop that keeps every enabled search on
+its own jittered schedule, backing off exponentially on any failure
+(rate limit or otherwise) and pacing scrapes so a burst of due
+searches never hits the boards back-to-back.
 """
 
 from __future__ import annotations
@@ -25,6 +28,10 @@ from linkedin_job_checker.store import Search, Store, SuitabilityState
 #: ``next_poll_at`` decides *what* is due, this only decides how often
 #: to look.
 _IDLE_SLEEP_SECONDS = 30.0
+#: Random pause between scrapes within one cycle (1–3 seconds), so a
+#: burst of due searches does not hammer the boards back-to-back.
+_PACE_MIN_SECONDS = 1.0
+_PACE_MAX_SECONDS = 3.0
 #: Ceiling for the exponential rate-limit backoff (24 hours).
 _BACKOFF_CAP_SECONDS = 24 * 60 * 60.0
 
@@ -82,22 +89,33 @@ async def poll_one(
 ) -> None:
     """Poll one search: scrape, dedup, judge, notify.
 
-    The first-ever poll only seeds the dedup table — ``mark_seen`` for
-    every result, no judging, no notifications — so a new search never
-    dumps the whole board on the user. Later polls judge and notify only
-    postings never seen before, marking each one seen *before* judging
-    so a crash mid-judge can never re-notify it.
+    The first poll that actually returns postings only seeds the dedup
+    table — ``mark_seen`` for every result, no judging, no notifications
+    — so a new search never dumps the whole board on the user. An empty
+    or failed scrape does not count as seeded, so a partial first poll
+    can never flood later polls.
+
+    Later polls judge each posting never seen before — under this
+    search *or any other* (:meth:`Store.is_seen_anywhere`, so
+    overlapping searches notify a job once) — and mark it seen only
+    *after* a successful judge: a judge failure raises and leaves the
+    posting unseen, so the next poll retries it instead of silently
+    dropping it.
 
     Raises:
         ScrapeRateLimited: the board rate-limited the scrape; propagated
             so the scheduler can back off. Nothing is seeded in that
             case, so a retry still seeds rather than notify.
         Exception: any other poll failure (LLM response, send error) —
-            propagated to the caller; :func:`run` logs it and moves on.
+            propagated to the caller; :func:`run` logs it, backs off, and
+            moves on.
     """
     postings = await scraper(_search(store, search_id).params)
     if not store.has_polled(search_id):
-        # First-ever poll: seed silently.
+        # First poll: seed silently — but only once the board actually
+        # answered with postings.
+        if not postings:
+            return
         for posting in postings:
             store.mark_seen(search_id, posting.board, posting.board_job_id)
         store.mark_polled(search_id)
@@ -105,9 +123,17 @@ async def poll_one(
     for posting in postings:
         if store.is_seen(search_id, posting.board, posting.board_job_id):
             continue
-        store.mark_seen(search_id, posting.board, posting.board_job_id)
+        if store.is_seen_anywhere(posting.board, posting.board_job_id):
+            # Judged or notified under another (overlapping) search: skip
+            # it here, but still mark it seen for this search so later
+            # polls skip it without re-checking every other search.
+            store.mark_seen(search_id, posting.board, posting.board_job_id)
+            continue
         suitable, _reason = await llm.judge(_judge_text(posting), criteria_text)
         state: SuitabilityState = "SUITABLE" if suitable else "NOT_SUITABLE"
+        # Seen only after a successful judge; the send stays at-most-once
+        # (a crash between set_suitability and send loses one message).
+        store.mark_seen(search_id, posting.board, posting.board_job_id)
         store.set_suitability(search_id, posting.board_job_id, state)
         if suitable:
             await bot.send(format_notification(posting))
@@ -122,6 +148,11 @@ def _backoff_seconds(config: Config, failures: int) -> float:
     """Exponential rate-limit backoff: one poll window, doubling per failure."""
     delay: float = config.poll_min_minutes * 60 * (2 ** (failures - 1))
     return min(delay, _BACKOFF_CAP_SECONDS)
+
+
+def _pace_seconds() -> float:
+    """A random inter-scrape pause inside ``[_PACE_MIN, _PACE_MAX]``."""
+    return random.uniform(_PACE_MIN_SECONDS, _PACE_MAX_SECONDS)
 
 
 async def run(
@@ -144,7 +175,10 @@ async def run(
     doubling per consecutive rate limit, capped at 24h) and the failure
     count resets on the next successful poll. Any other failure while
     polling one search (LLM error, Telegram send error, ...) is logged
-    and skipped — a single search can never kill the loop.
+    and backed off the same way — a single search can neither kill the
+    loop nor get re-scraped every idle cycle. Scrapes within one cycle
+    are paced a random 1–3 seconds apart so a burst of due searches
+    never hits the boards back-to-back.
     """
     failures: dict[str, int] = {}
     while True:
@@ -168,14 +202,21 @@ async def run(
                 store.touch_search(
                     search_id, now + _backoff_seconds(config, failures[search_id])
                 )
-                continue
             except Exception:
                 # Log-and-continue: one search's transient failure (LLM
-                # response, Telegram outage, ...) must not stop the others.
+                # response, Telegram outage, ...) must not stop the
+                # others — and rescheduling it with the same failure
+                # backoff keeps it from being hot-retried until then.
+                failures[search_id] = failures.get(search_id, 0) + 1
                 logger.exception("poll of search %s failed; continuing", search_id)
-                continue
-            failures.pop(search_id, None)
-            store.touch_search(search_id, now + _jitter_seconds(config))
+                store.touch_search(
+                    search_id, now + _backoff_seconds(config, failures[search_id])
+                )
+            else:
+                failures.pop(search_id, None)
+                store.touch_search(search_id, now + _jitter_seconds(config))
+            # Pace the boards: never scrape back-to-back within one cycle.
+            await sleep_fn(_pace_seconds())
         if should_stop is not None and should_stop():
             return
         await sleep_fn(_IDLE_SLEEP_SECONDS)

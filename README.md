@@ -16,8 +16,10 @@ One async process runs everything:
   board — it never dumps the whole board on you.
 - **Backoff** — when a board answers with a rate limit (HTTP 429), that
   search backs off exponentially: one poll window, doubling per consecutive
-  rate limit, capped at 24 hours. Any other per-search failure is logged and
-  skipped; the loop keeps running.
+  failure, capped at 24 hours. Any other per-search failure (LLM outage,
+  Telegram error) is logged and backed off the same way; the loop keeps
+  running. Scrapes within one cycle are spaced 1–3 seconds apart, so a
+  burst of due searches never hammers the boards back-to-back.
 
 ## Run it
 
@@ -58,7 +60,7 @@ Recognized boards: `linkedin`, `indeed`, `bayt`, `zip_recruiter`,
 | Command | Effect |
 | --- | --- |
 | `/start` | Register the sending chat as the bot's owner. The first chat wins; every other chat is silently ignored. |
-| `/set-criteria <text>` | Create job searches from your criteria text, optionally with a resume attached to the same message. Append-only: existing searches are never changed or deleted. With neither text nor attachment, the bot replies with a usage hint. |
+| `/set-criteria <text>` | Create job searches from your criteria text, optionally with a resume attached to the same message. Append-only: existing searches are never changed or deleted. Each message creates at most 10 searches (identical parameter sets are merged). With neither text nor attachment, the bot replies with a usage hint; an LLM/network failure gets a short friendly reply. |
 | `/list-job-search` | List every search: id, enabled/cancelled state, and resolved parameters. |
 | `/set-job-search-keywords <search-id> <keywords>` | Edit one search's scrape keywords. The text after the id becomes the new `search_term` verbatim — e.g. `/set-job-search-keywords <id> senior backend golang` — or `key=value` tokens override individual fields (`search_term=golang hours_old=24`; `true`/`false` → bool, digits → int; values may not contain spaces). The next poll scrapes with the edited keywords. Dedup history is kept, so jobs already notified are never re-notified. `site_name` (the boards) is not overridable. |
 | `/cancel-job-search <search-id>` | Disable a search. Its dedup history is kept, so jobs it already notified about can never be re-notified. |
@@ -89,9 +91,12 @@ ellipsis marking any cut.
   (default: 15 postings). LinkedIn descriptions are not fetched at search
   time; when a posting's description is empty, the LLM judges on
   title + company alone.
-- **At-most-once notifications.** A posting is recorded as seen *before*
-  it is judged: if the process dies mid-judge or Telegram delivery fails,
-  that notification is lost rather than re-sent later.
+- **At-most-once notifications.** A posting is judged first and recorded
+  as seen only after a successful judge, so a transient LLM failure never
+  silently drops it — the next poll judges it again. If the process dies
+  after the record but before Telegram delivery, that one notification is
+  lost rather than re-sent. Dedup is global across searches: a job
+  notified under one search is never re-notified under an overlapping one.
 - **No OCR.** Scanned PDF resumes are unsupported.
 
 ## Development
