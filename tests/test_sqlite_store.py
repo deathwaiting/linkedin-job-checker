@@ -1,0 +1,163 @@
+"""Tests for the SQLite-backed Store implementation."""
+
+import json
+import os
+import sqlite3
+from typing import Any
+
+import pytest
+
+from linkedin_job_checker.parameters import SearchParameters
+from linkedin_job_checker.sqlite_store import SqliteStore
+
+
+def _fetch_all(db_path: str, sql: str, params: tuple[Any, ...] = ()) -> list[Any]:
+    """Read rows straight from the database file, outside the Store API."""
+    conn = sqlite3.connect(db_path)
+    try:
+        return conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+
+
+def test_add_and_list_searches(tmp_path):
+    store = SqliteStore(str(tmp_path / "t.db"))
+    cid = store.upsert_criteria("backend roles")
+    params = SearchParameters(
+        site_name=["linkedin"], search_term="backend go", location="Egypt"
+    )
+    sid = store.add_search(cid, params)
+    assert any(s.id == sid and s.criteria_id == cid for s in store.list_searches())
+
+
+def test_list_searches_roundtrips_params(tmp_path):
+    store = SqliteStore(str(tmp_path / "t.db"))
+    cid = store.upsert_criteria("backend roles")
+    params = SearchParameters(
+        site_name=["linkedin", "bayt"],
+        search_term="backend go",
+        location="Egypt",
+        is_remote=True,
+        results_wanted=20,
+        hours_old=48,
+    )
+    sid = store.add_search(cid, params)
+    row = next(s for s in store.list_searches() if s.id == sid)
+    assert row.params == params
+    assert row.criteria_id == cid
+    assert row.enabled is True
+
+
+def test_register_user_is_single_user(tmp_path):
+    store = SqliteStore(str(tmp_path / "t.db"))
+    assert store.get_active_chat_id() is None
+    assert store.register_user(111) is True
+    assert store.get_active_chat_id() == 111
+    # A second, different chat id is rejected; the first registration wins.
+    assert store.register_user(222) is False
+    assert store.get_active_chat_id() == 111
+    # Re-registering the active user is idempotent.
+    assert store.register_user(111) is True
+
+
+def test_upsert_criteria_is_idempotent_per_text(tmp_path):
+    store = SqliteStore(str(tmp_path / "t.db"))
+    first = store.upsert_criteria("go roles in Egypt")
+    again = store.upsert_criteria("go roles in Egypt")
+    other = store.upsert_criteria("java roles")
+    assert first == again
+    assert first != other
+
+
+def test_is_seen_and_mark_seen_dedup(tmp_path):
+    store = SqliteStore(str(tmp_path / "t.db"))
+    cid = store.upsert_criteria("go roles")
+    sid = store.add_search(cid, SearchParameters(["linkedin"], "go", "Egypt"))
+    assert store.is_seen(sid, "linkedin", "j-1") is False
+    store.mark_seen(sid, "linkedin", "j-1")
+    assert store.is_seen(sid, "linkedin", "j-1") is True
+    # Dedup keys on (board, board_job_id): another id or board stays unseen.
+    assert store.is_seen(sid, "linkedin", "j-2") is False
+    assert store.is_seen(sid, "bayt", "j-1") is False
+    # Re-marking is idempotent.
+    store.mark_seen(sid, "linkedin", "j-1")
+    # A different search has its own dedup table.
+    other = store.add_search(cid, SearchParameters(["linkedin"], "java", "Egypt"))
+    assert store.is_seen(other, "linkedin", "j-1") is False
+
+
+def test_cancel_search_disables(tmp_path):
+    store = SqliteStore(str(tmp_path / "t.db"))
+    cid = store.upsert_criteria("go roles")
+    sid = store.add_search(cid, SearchParameters(["linkedin"], "go", "Egypt"))
+    assert sid in store.get_next_poll_due(now=1000.0)
+    store.cancel_search(sid)
+    row = next(s for s in store.list_searches() if s.id == sid)
+    assert row.enabled is False
+    assert sid not in store.get_next_poll_due(now=1000.0)
+
+
+def test_get_next_poll_due_and_touch_search(tmp_path):
+    store = SqliteStore(str(tmp_path / "t.db"))
+    cid = store.upsert_criteria("go roles")
+    sid_a = store.add_search(cid, SearchParameters(["linkedin"], "go", "Cairo"))
+    sid_b = store.add_search(cid, SearchParameters(["bayt"], "java", "Alexandria"))
+    # New searches start due immediately (next_poll_at defaults to 0).
+    assert set(store.get_next_poll_due(now=0.0)) == {sid_a, sid_b}
+    store.touch_search(sid_a, next_poll_at=500.0)
+    assert store.get_next_poll_due(now=100.0) == [sid_b]
+    assert set(store.get_next_poll_due(now=500.0)) == {sid_a, sid_b}
+    # A disabled search is never due, whatever its schedule says.
+    store.cancel_search(sid_b)
+    assert store.get_next_poll_due(now=10_000.0) == [sid_a]
+
+
+def test_update_search_keywords_persists(tmp_path):
+    db = str(tmp_path / "t.db")
+    store = SqliteStore(db)
+    cid = store.upsert_criteria("go roles")
+    sid = store.add_search(cid, SearchParameters(["linkedin"], "go", "Cairo"))
+    store.update_search_keywords(sid, {"search_term": "golang", "hours_old": 24})
+    rows = _fetch_all(db, "SELECT keywords_json FROM searches WHERE id = ?", (sid,))
+    assert len(rows) == 1
+    assert json.loads(rows[0][0]) == {"search_term": "golang", "hours_old": 24}
+
+
+def test_set_suitability_updates_seen_jobs(tmp_path):
+    db = str(tmp_path / "t.db")
+    store = SqliteStore(db)
+    cid = store.upsert_criteria("go roles")
+    sid = store.add_search(cid, SearchParameters(["linkedin", "bayt"], "go", "Cairo"))
+    store.mark_seen(sid, "linkedin", "j-1")
+    store.mark_seen(sid, "bayt", "j-1")
+    # set_suitability has no board argument: it judges the board_job_id
+    # wherever it was seen within the search.
+    store.set_suitability(sid, "j-1", "SUITABLE")
+    rows = _fetch_all(
+        db,
+        "SELECT board, suitability FROM jobs WHERE search_id = ? AND board_job_id = ?",
+        (sid, "j-1"),
+    )
+    assert dict(rows) == {"linkedin": "SUITABLE", "bayt": "SUITABLE"}
+    # Judging a job that was never seen is a silent no-op.
+    store.set_suitability(sid, "j-404", "NOT_SUITABLE")
+
+
+def test_add_search_rejects_unknown_criteria(tmp_path):
+    store = SqliteStore(str(tmp_path / "t.db"))
+    with pytest.raises(sqlite3.IntegrityError):
+        store.add_search("missing", SearchParameters(["linkedin"], "go", "Cairo"))
+
+
+def test_opens_in_memory_database():
+    store = SqliteStore(":memory:")
+    assert store.register_user(1) is True
+    assert store.get_active_chat_id() == 1
+
+
+def test_creates_parent_directories(tmp_path):
+    db = str(tmp_path / "nested" / "jobs.db")
+    store = SqliteStore(db)
+    cid = store.upsert_criteria("go roles")
+    store.add_search(cid, SearchParameters(["linkedin"], "go", "Cairo"))
+    assert os.path.isfile(db)

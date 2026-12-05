@@ -1,0 +1,90 @@
+"""Persistence contract: the :class:`Store` protocol and its data shapes.
+
+Business logic only ever talks to :class:`Store`; the concrete
+implementation lives in :mod:`linkedin_job_checker.sqlite_store`. Keeping
+the protocol in its own module lets a later Firestore (or other) backend
+be swapped in without touching any caller.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol
+
+from linkedin_job_checker.parameters import SearchParameters
+
+#: Suitability verdicts a seen job can carry (LLM-judged).
+SuitabilityState = Literal["UNKNOWN", "SUITABLE", "NOT_SUITABLE"]
+
+
+@dataclass
+class Search:
+    """One persisted search row, as returned by :meth:`Store.list_searches`."""
+
+    id: str
+    criteria_id: str
+    params: SearchParameters
+    enabled: bool
+
+
+class Store(Protocol):
+    """Persistence surface for users, criteria, searches, and job state."""
+
+    def register_user(self, chat_id: int) -> bool:
+        """Claim this single-user bot for ``chat_id``.
+
+        Returns ``True`` when ``chat_id`` is the active chat id afterwards
+        (first registration, or the already-active chat re-registering);
+        ``False`` when a different chat id already owns the bot.
+        """
+        ...
+
+    def get_active_chat_id(self) -> int | None:
+        """Return the registered chat id, or ``None`` until one registers."""
+        ...
+
+    def upsert_criteria(self, text: str) -> str:
+        """Persist criteria ``text``, returning its stable id.
+
+        Idempotent per text: re-submitting identical criteria returns the
+        existing criteria id instead of appending a duplicate row.
+        """
+        ...
+
+    def add_search(self, criteria_id: str, params: SearchParameters) -> str:
+        """Append a new enabled search under ``criteria_id``; return its id."""
+        ...
+
+    def list_searches(self) -> list[Search]:
+        """Return every search, enabled and disabled, params rehydrated."""
+        ...
+
+    def update_search_keywords(self, search_id: str, keywords: dict[str, Any]) -> None:
+        """Overwrite ``search_id``'s keyword overrides in place."""
+        ...
+
+    def cancel_search(self, search_id: str) -> None:
+        """Disable ``search_id``; its dedup history is kept, never deleted."""
+        ...
+
+    def is_seen(self, search_id: str, board: str, board_job_id: str) -> bool:
+        """Whether ``board``/``board_job_id`` was already seen for the search."""
+        ...
+
+    def mark_seen(self, search_id: str, board: str, board_job_id: str) -> None:
+        """Record ``board``/``board_job_id`` as seen (idempotent)."""
+        ...
+
+    def set_suitability(
+        self, search_id: str, board_job_id: str, state: SuitabilityState
+    ) -> None:
+        """Set the suitability of every seen ``board_job_id`` in the search."""
+        ...
+
+    def get_next_poll_due(self, now: float) -> list[str]:
+        """Return ids of enabled searches due at or before ``now``."""
+        ...
+
+    def touch_search(self, search_id: str, next_poll_at: float) -> None:
+        """Reschedule ``search_id``'s next poll to ``next_poll_at``."""
+        ...
