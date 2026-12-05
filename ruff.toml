@@ -1,0 +1,17 @@
+# Ruff configuration for linting and formatting.
+# Docs: https://docs.astral.sh/ruff/configuration/
+target-version = "py310"
+# `docs/` holds prose plans/specs; ruff would otherwise reformat Python
+# snippets embedded in their Markdown.
+exclude = ["docs"]
+
+[lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # import sorting
+    "B",   # flake8-bugbear
+    "UP",  # pyupgrade
+    "SIM", # flake8-simplify
+]

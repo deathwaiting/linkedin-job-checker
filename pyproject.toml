@@ -1,0 +1,21 @@
+[project]
+name = "linkedin-job-checker"
+version = "0.1.0"
+description = "Personal Telegram bot that watches job searches via JobSpy, filters them through an LLM (OpenRouter), and notifies the user."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "ahmed", email = "a.galal7@gmail.com" }]
+requires-python = ">=3.10"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+    "mypy>=1.13",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
