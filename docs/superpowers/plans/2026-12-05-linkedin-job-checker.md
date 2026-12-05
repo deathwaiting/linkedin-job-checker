@@ -22,7 +22,7 @@
 - Notification is at-most-once (crash between judge and send may drop one message — acceptable).
 - Telegram messages over 4096 chars are truncated, relying on the job link.
 - Single-user: only the first-registered chat id is served.
-- LLM model default `deep seek v4 pro 0813` (`OPENROUTER_MODEL`).
+- LLM model default `deepseek/deepseek-v4-pro-0813` (`OPENROUTER_MODEL`).
 - Conventions: `src/` layout, pytest, ruff, mypy.
 
 ## Review Focus
@@ -50,7 +50,7 @@ The spec's behavior that no single task's tests naturally exercise, most failure
 
 **Interfaces:**
 - Consumes: nothing.
-- Produces: `Config` (pydantic `BaseSettings`-style dataclass) read from env with fields: `telegram_bot_token: str`, `openrouter_api_key: str`, `openrouter_model: str = "deep seek v4 pro 0813"`, `job_sites: list[str] = ["linkedin","indeed","bayt"]`, `poll_min_minutes: int = 20`, `poll_max_minutes: int = 45`, `db_path: str = "data/jobs.db"`. Factory `load_config() -> Config` that validates `poll_min_minutes <= poll_max_minutes` and that required secrets are non-empty.
+- Produces: `Config` (pydantic `BaseSettings`-style dataclass) read from env with fields: `telegram_bot_token: str`, `openrouter_api_key: str`, `openrouter_model: str = "deepseek/deepseek-v4-pro-0813"`, `job_sites: list[str] = ["linkedin","indeed","bayt"]`, `poll_min_minutes: int = 20`, `poll_max_minutes: int = 45`, `db_path: str = "data/jobs.db"`. Factory `load_config() -> Config` that validates `poll_min_minutes <= poll_max_minutes` and that required secrets are non-empty.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -60,7 +60,7 @@ def test_load_config_defaults(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")
     cfg = load_config()
     assert cfg.job_sites == ["linkedin", "indeed", "bayt"]
-    assert cfg.openrouter_model == "deep seek v4 pro 0813"
+    assert cfg.openrouter_model == "deepseek/deepseek-v4-pro-0813"
     assert (cfg.poll_min_minutes, cfg.poll_max_minutes) == (20, 45)
 ```
 

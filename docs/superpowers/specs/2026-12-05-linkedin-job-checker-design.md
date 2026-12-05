@@ -90,7 +90,7 @@ A over B.
   parameter sets / `search_term` strings. The LLM never invents keyword text.
 - **Sites default** `linkedin, indeed, bayt` via `JOB_SITES`; the LLM may
   select among/within boards per search, with `JOB_SITES` as the ceiling.
-- **Single LLM model** (default `deep seek v4 pro 0813`, `OPENROUTER_MODEL`)
+- **Single LLM model** (default `deepseek/deepseek-v4-pro-0813`, `OPENROUTER_MODEL`)
   for both translation and suitability judging.
 - **Description fetch only for new results** (detail lookup per new posting,
   not on every poll), to minimize board requests.

@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 #: Default site allowlist (comma-separated ``JOB_SITES`` in env).
 DEFAULT_JOB_SITES: list[str] = ["linkedin", "indeed", "bayt"]
 #: Default OpenRouter model (``OPENROUTER_MODEL`` in env).
-DEFAULT_OPENROUTER_MODEL = "deep seek v4 pro 0813"
+DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4-pro-0813"
 #: Default lower/upper poll cadence bounds, in minutes.
 DEFAULT_POLL_MIN_MINUTES = 20
 DEFAULT_POLL_MAX_MINUTES = 45

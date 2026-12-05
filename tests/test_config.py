@@ -10,7 +10,7 @@ def test_load_config_defaults(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")
     cfg = load_config()
     assert cfg.job_sites == ["linkedin", "indeed", "bayt"]
-    assert cfg.openrouter_model == "deep seek v4 pro 0813"
+    assert cfg.openrouter_model == "deepseek/deepseek-v4-pro-0813"
     assert (cfg.poll_min_minutes, cfg.poll_max_minutes) == (20, 45)
     assert cfg.telegram_bot_token == "t"
     assert cfg.openrouter_api_key == "k"
