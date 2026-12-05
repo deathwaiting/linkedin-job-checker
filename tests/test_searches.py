@@ -76,9 +76,7 @@ def test_create_passes_criteria_and_resume_to_llm():
     store = SqliteStore(":memory:")
     llm = StubLLM(TranslatedStructure(regions=["Egypt"], stacks=["go"]))
     asyncio.run(
-        create_searches_from_criteria(
-            store, llm, "go roles", resume_text="resume text"
-        )
+        create_searches_from_criteria(store, llm, "go roles", resume_text="resume text")
     )
     assert llm.calls == [("go roles", "resume text")]
     assert len(store.list_searches()) == 1

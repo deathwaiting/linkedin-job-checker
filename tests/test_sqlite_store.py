@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+from dataclasses import asdict
 from typing import Any
 
 import pytest
@@ -161,3 +162,65 @@ def test_creates_parent_directories(tmp_path):
     cid = store.upsert_criteria("go roles")
     store.add_search(cid, SearchParameters(["linkedin"], "go", "Cairo"))
     assert os.path.isfile(db)
+
+
+def test_get_criteria_text_roundtrip():
+    store = SqliteStore(":memory:")
+    cid = store.upsert_criteria("go roles")
+    assert store.get_criteria_text(cid) == "go roles"
+    with pytest.raises(KeyError):
+        store.get_criteria_text("missing")
+
+
+def test_has_polled_and_mark_polled():
+    store = SqliteStore(":memory:")
+    cid = store.upsert_criteria("go roles")
+    sid = store.add_search(cid, SearchParameters(["linkedin"], "go", "Cairo"))
+    assert store.has_polled(sid) is False
+    store.mark_polled(sid)
+    assert store.has_polled(sid) is True
+    # Idempotent: re-marking a polled search changes nothing.
+    store.mark_polled(sid)
+    assert store.has_polled(sid) is True
+
+
+def test_mark_polled_on_unknown_search_is_no_op():
+    store = SqliteStore(":memory:")
+    store.mark_polled("missing")  # must not raise
+    assert store.has_polled("missing") is False
+
+
+def test_polled_once_column_migrates_for_older_databases(tmp_path):
+    # A database written by the previous schema (no polled_once column)
+    # must be migrated in place when opened.
+    db = str(tmp_path / "old.db")
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        """
+        CREATE TABLE criteria (
+            id TEXT PRIMARY KEY, text TEXT NOT NULL, created_at REAL NOT NULL
+        );
+        CREATE TABLE searches (
+            id TEXT PRIMARY KEY,
+            criteria_id TEXT NOT NULL REFERENCES criteria (id),
+            params_json TEXT NOT NULL,
+            keywords_json TEXT NOT NULL DEFAULT '{}',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            next_poll_at REAL NOT NULL DEFAULT 0.0
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO criteria (id, text, created_at) VALUES ('c1', 'go roles', 0)"
+    )
+    conn.execute(
+        "INSERT INTO searches (id, criteria_id, params_json) VALUES ('s1', 'c1', ?)",
+        (json.dumps(asdict(SearchParameters(["linkedin"], "go", "Cairo"))),),
+    )
+    conn.commit()
+    conn.close()
+
+    store = SqliteStore(db)
+    assert store.has_polled("s1") is False
+    store.mark_polled("s1")
+    assert store.has_polled("s1") is True

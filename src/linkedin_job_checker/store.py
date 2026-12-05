@@ -51,6 +51,14 @@ class Store(Protocol):
         """
         ...
 
+    def get_criteria_text(self, criteria_id: str) -> str:
+        """Return the stored text for ``criteria_id``.
+
+        Raises:
+            KeyError: no criteria row exists under ``criteria_id``.
+        """
+        ...
+
     def add_search(self, criteria_id: str, params: SearchParameters) -> str:
         """Append a new enabled search under ``criteria_id``; return its id."""
         ...
@@ -87,4 +95,17 @@ class Store(Protocol):
 
     def touch_search(self, search_id: str, next_poll_at: float) -> None:
         """Reschedule ``search_id``'s next poll to ``next_poll_at``."""
+        ...
+
+    def has_polled(self, search_id: str) -> bool:
+        """Whether ``search_id`` has completed a poll at least once.
+
+        Drives the "first poll seeds silently" rule: the very first poll
+        of a search only records what is on the board — no judging, no
+        notifications.
+        """
+        ...
+
+    def mark_polled(self, search_id: str) -> None:
+        """Record that ``search_id`` completed a poll (idempotent)."""
         ...

@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS searches (
     params_json TEXT NOT NULL,
     keywords_json TEXT NOT NULL DEFAULT '{}',
     enabled INTEGER NOT NULL DEFAULT 1,
-    next_poll_at REAL NOT NULL DEFAULT 0.0
+    next_poll_at REAL NOT NULL DEFAULT 0.0,
+    polled_once INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS jobs (
     search_id TEXT NOT NULL REFERENCES searches (id),
@@ -56,7 +57,8 @@ class SqliteStore(Store):
         """Open or create the database at ``db_path`` and ensure the schema.
 
         Parent directories are created as needed (``":memory:"`` is passed
-        through untouched).
+        through untouched). Databases written by older schema versions are
+        migrated in place (see :meth:`_migrate_polled_once`).
         """
         parent = os.path.dirname(db_path)
         if parent and db_path != ":memory:":
@@ -66,6 +68,25 @@ class SqliteStore(Store):
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.executescript(_SCHEMA)
+        self._migrate_polled_once()
+
+    def _migrate_polled_once(self) -> None:
+        """Add the ``polled_once`` column to pre-existing databases.
+
+        ``CREATE TABLE IF NOT EXISTS`` never touches a table that already
+        exists, so a database written before the column existed needs an
+        explicit ``ALTER TABLE``.
+        """
+        columns = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(searches)")
+        }
+        if "polled_once" not in columns:
+            with self._conn:
+                self._conn.execute(
+                    "ALTER TABLE searches"
+                    " ADD COLUMN polled_once INTEGER NOT NULL DEFAULT 0"
+                )
 
     def register_user(self, chat_id: int) -> bool:
         """Register the first chat id; later, different ids are rejected."""
@@ -101,6 +122,20 @@ class SqliteStore(Store):
                     (time.time(), criteria_id),
                 )
         return criteria_id
+
+    def get_criteria_text(self, criteria_id: str) -> str:
+        """Return the text stored under ``criteria_id``.
+
+        Raises:
+            KeyError: no criteria row exists under ``criteria_id``.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT text FROM criteria WHERE id = ?", (criteria_id,)
+            ).fetchone()
+        if row is None:
+            raise KeyError(criteria_id)
+        return str(row["text"])
 
     def add_search(self, criteria_id: str, params: SearchParameters) -> str:
         """Append a search row: enabled, empty keywords, due immediately."""
@@ -195,4 +230,19 @@ class SqliteStore(Store):
             self._conn.execute(
                 "UPDATE searches SET next_poll_at = ? WHERE id = ?",
                 (next_poll_at, search_id),
+            )
+
+    def has_polled(self, search_id: str) -> bool:
+        """Whether the search completed a poll at least once."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT polled_once FROM searches WHERE id = ?", (search_id,)
+            ).fetchone()
+        return bool(row is not None and row["polled_once"])
+
+    def mark_polled(self, search_id: str) -> None:
+        """Record a completed poll; unknown ids are a silent no-op."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE searches SET polled_once = 1 WHERE id = ?", (search_id,)
             )
