@@ -1,2 +1,114 @@
 # linkedin-job-checker
-A small utility to auto-check saved job search results on linked in
+
+A personal, single-user Telegram bot that watches job boards for you.
+It scrapes your configured job searches on a randomized schedule (via
+[JobSpy](https://pypi.org/project/python-jobspy/)), filters each new posting
+through an LLM ([OpenRouter](https://openrouter.ai/)), and sends one Telegram
+message per posting that matches your criteria.
+
+One async process runs everything:
+
+- **Bot loop** — aiogram long polling; serves the five commands below.
+- **Scheduler loop** — every enabled search is polled with a random delay
+  between `POLL_MIN_MINUTES` and `POLL_MAX_MINUTES`: scrape → dedup against
+  the SQLite store → judge unseen postings via the LLM → notify on a match.
+  The very first poll of a new search only records what is already on the
+  board — it never dumps the whole board on you.
+- **Backoff** — when a board answers with a rate limit (HTTP 429), that
+  search backs off exponentially: one poll window, doubling per consecutive
+  rate limit, capped at 24 hours. Any other per-search failure is logged and
+  skipped; the loop keeps running.
+
+## Run it
+
+Build the image and start the bot:
+
+```bash
+docker build -t linkedin-job-checker .
+docker run -d --name job-checker \
+  -e TELEGRAM_BOT_TOKEN='123456:ABC-DEF...' \
+  -e OPENROUTER_API_KEY='sk-or-v1-...' \
+  -v job-checker-data:/data \
+  linkedin-job-checker
+```
+
+Configuration is env-only: pass the two required secrets with `-e` (or
+`--env-file`), plus any of the tuning variables below. All state —
+registration, searches, dedup history — lives in one SQLite file under
+`/data`, so a named volume keeps it across restarts. Without the two
+secrets the process exits immediately with a clear error.
+
+## Configuration
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `TELEGRAM_BOT_TOKEN` | **yes** | — | Bot token from [@BotFather](https://t.me/BotFather). |
+| `OPENROUTER_API_KEY` | **yes** | — | OpenRouter API key; used for both translation and judging. |
+| `OPENROUTER_MODEL` | no | `deepseek/deepseek-v4-pro-0813` | OpenRouter model id for both LLM calls. |
+| `JOB_SITES` | no | `linkedin,indeed,bayt` | Comma-separated boards the bot may scrape; the LLM's board picks are clipped to this list. |
+| `POLL_MIN_MINUTES` | no | `20` | Lower bound of the randomized poll interval, in minutes. |
+| `POLL_MAX_MINUTES` | no | `45` | Upper bound. Startup fails if the minimum exceeds the maximum. |
+| `DB_PATH` | no | `data/jobs.db` (`/data/jobs.db` in the image) | SQLite state file. |
+
+Recognized boards: `linkedin`, `indeed`, `bayt`, `zip_recruiter`,
+`glassdoor`, `google`, `seek`, `naukri`, `hellowork`, `bdjobs`.
+
+## Bot commands
+
+| Command | Effect |
+| --- | --- |
+| `/start` | Register the sending chat as the bot's owner. The first chat wins; every other chat is silently ignored. |
+| `/set-criteria <text>` | Create job searches from your criteria text, optionally with a resume attached to the same message. Append-only: existing searches are never changed or deleted. With neither text nor attachment, the bot replies with a usage hint. |
+| `/list-job-search` | List every search: id, enabled/cancelled state, and resolved parameters. |
+| `/set-job-search-keywords <search-id> <key=value> ...` | Store keyword overrides for one search, e.g. `search_term=golang hours_old=24` (`true`/`false` → bool, digits → int; values may not contain spaces). Overrides are persisted but not applied to scraping yet — see [limitations](#limitations). |
+| `/cancel-job-search <search-id>` | Disable a search. Its dedup history is kept, so jobs it already notified about can never be re-notified. |
+
+## Resumes
+
+`/set-criteria` accepts a resume attached to the same message; its extracted
+text becomes extra context for the LLM alongside your criteria text.
+
+- `.docx` — paragraph text via python-docx.
+- `.pdf` — **text layer only**, via pdfplumber (pages joined with newlines).
+- **No OCR**: a scanned/image-only PDF yields an empty string and
+  contributes nothing. Unsupported extensions and malformed files also
+  yield an empty string instead of an error.
+
+## Notifications
+
+One message per suitable posting: the job link first (so truncation can
+never cut it), then `title @ company`, the company link, and the
+description — capped at Telegram's 4096-character limit, with a trailing
+ellipsis marking any cut.
+
+## Limitations
+
+- **Single-user.** The first chat to send `/start` owns the bot; every
+  other chat is ignored.
+- **Low-volume scraping.** Each search pulls a small page per poll
+  (default: 15 postings). LinkedIn descriptions are not fetched at search
+  time; when a posting's description is empty, the LLM judges on
+  title + company alone.
+- **At-most-once notifications.** A posting is recorded as seen *before*
+  it is judged: if the process dies mid-judge or Telegram delivery fails,
+  that notification is lost rather than re-sent later.
+- **Keyword overrides are stored, not applied.** `/set-job-search-keywords`
+  persists `key=value` pairs with the search row, but they are not yet
+  merged into the parameters used at poll time.
+- **No OCR.** Scanned PDF resumes are unsupported.
+
+## Development
+
+Python ≥ 3.11 and [uv](https://docs.astral.sh/uv/):
+
+```bash
+uv sync --frozen                       # runtime + dev dependencies
+uv run pytest                          # test suite
+uv run ruff check .
+uv run mypy src                        # strict mode (mypy.ini)
+uv run python -m linkedin_job_checker.main   # run from source (env vars required)
+```
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE).

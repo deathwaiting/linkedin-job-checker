@@ -1,0 +1,23 @@
+# Keep the build context minimal: the Dockerfile only COPYs
+# pyproject.toml, uv.lock, README.md, LICENSE, and src/.
+
+# Python bytecode and tool caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtualenv
+.venv/
+
+# VCS / planning artifacts
+.git/
+.superpowers/
+
+# Never shipped in the image
+tests/
+
+# Local state and build output
+*.db
+dist/
