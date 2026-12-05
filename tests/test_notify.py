@@ -44,3 +44,18 @@ def test_truncation_preserves_links():
     assert COMPANY_URL in out
     assert out.endswith("…")
     assert len(out) <= 4096
+
+
+def test_oversized_header_hard_truncated():
+    p = JobPosting(
+        board="linkedin",
+        board_job_id="1",
+        title="t" * 2000,
+        company="c" * 2000,
+        job_url="http://j",
+        company_url="http://c" + "y" * 2000,
+        description="body",
+    )
+    out = format_notification(p)
+    assert len(out) <= 4096
+    assert out.startswith("http://j")
