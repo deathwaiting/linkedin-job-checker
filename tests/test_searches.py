@@ -1,0 +1,136 @@
+"""Tests for the search lifecycle service."""
+
+import asyncio
+import json
+import sqlite3
+
+from linkedin_job_checker.config import Config
+from linkedin_job_checker.models import TranslatedStructure
+from linkedin_job_checker.searches import (
+    create_searches_from_criteria,
+    update_keywords,
+)
+from linkedin_job_checker.sqlite_store import SqliteStore
+
+#: A config with the default job-site allowlist and no env coupling.
+CONFIG = Config(telegram_bot_token="t", openrouter_api_key="k")
+
+
+class StubLLM:
+    """LLM stand-in: returns one canned structure per ``translate`` call."""
+
+    def __init__(self, *structures: TranslatedStructure) -> None:
+        self.calls: list[tuple[str, str | None]] = []
+        self._structures = list(structures)
+
+    async def translate(self, criteria: str, resume: str | None) -> TranslatedStructure:
+        """Record the call and hand back the next canned structure."""
+        self.calls.append((criteria, resume))
+        return self._structures.pop(0)
+
+
+def _fetch_keywords(db: str, search_id: str) -> object:
+    """Read one search's ``keywords_json`` straight from the database file."""
+    conn = sqlite3.connect(db)
+    try:
+        row = conn.execute(
+            "SELECT keywords_json FROM searches WHERE id = ?", (search_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    return json.loads(row[0])
+
+
+def test_create_persists_one_search_per_params():
+    store = SqliteStore(":memory:")
+    structure = TranslatedStructure(
+        boards=["linkedin"],
+        regions=["Egypt"],
+        stacks=["go", "python"],
+        remote_modes=["remote"],
+        seniority="senior",
+        title_hint="backend engineer",
+    )
+    llm = StubLLM(structure)
+    ids = asyncio.run(
+        create_searches_from_criteria(store, llm, "senior backend roles", CONFIG)
+    )
+    # One search per (region x stack x remote-mode) combination: two stacks.
+    assert len(ids) == 2
+    searches = store.list_searches()
+    assert [s.id for s in searches] == ids
+    criteria_id = store.upsert_criteria("senior backend roles")
+    for search in searches:
+        assert search.criteria_id == criteria_id
+        assert search.params.site_name == ["linkedin"]
+        assert search.params.location == "Egypt"
+        assert search.params.is_remote is True
+        assert search.enabled is True
+
+
+def test_create_passes_criteria_and_resume_to_llm():
+    store = SqliteStore(":memory:")
+    llm = StubLLM(TranslatedStructure(regions=["Egypt"], stacks=["go"]))
+    asyncio.run(
+        create_searches_from_criteria(
+            store, llm, "go roles", CONFIG, resume_text="resume text"
+        )
+    )
+    assert llm.calls == [("go roles", "resume text")]
+    assert len(store.list_searches()) == 1
+
+
+def test_second_set_criteria_appends():
+    # The review focus: a second /set-criteria must append, never replace.
+    store = SqliteStore(":memory:")
+    first_llm = StubLLM(
+        TranslatedStructure(
+            boards=["linkedin"], regions=["Egypt"], stacks=["go", "python"]
+        )
+    )
+    first_ids = asyncio.run(
+        create_searches_from_criteria(store, first_llm, "backend roles", CONFIG)
+    )
+    assert len(first_ids) == 2
+    first_snapshot = store.list_searches()
+
+    second_llm = StubLLM(
+        TranslatedStructure(boards=["bayt"], regions=["Riyadh"], stacks=["rust"])
+    )
+    second_ids = asyncio.run(
+        create_searches_from_criteria(store, second_llm, "rust roles", CONFIG)
+    )
+
+    # The search list grew instead of being replaced.
+    searches = store.list_searches()
+    assert len(searches) == 3
+    assert set(second_ids) == {s.id for s in searches} - set(first_ids)
+    # Every pre-existing search survives untouched: same id, params, criteria.
+    by_id = {s.id: s for s in searches}
+    for search in first_snapshot:
+        assert by_id[search.id] == search
+
+
+def test_update_keywords_mutates_in_place_preserving_dedup(tmp_path):
+    db = str(tmp_path / "t.db")
+    store = SqliteStore(db)
+    llm = StubLLM(TranslatedStructure(boards=["linkedin"], regions=["Egypt"]))
+    search_id = asyncio.run(
+        create_searches_from_criteria(store, llm, "go roles", CONFIG)
+    )[0]
+    store.mark_seen(search_id, "linkedin", "j-1")
+    store.mark_seen(search_id, "indeed", "j-2")
+
+    keywords = {"search_term": "golang", "hours_old": 24}
+    asyncio.run(update_keywords(store, search_id, keywords))
+
+    # In place: same single row, same id, params untouched, still enabled.
+    searches = store.list_searches()
+    assert len(searches) == 1
+    assert searches[0].id == search_id
+    assert searches[0].params.search_term != "golang"  # params are not the keywords
+    # The dedup base survives: previously seen jobs stay seen.
+    assert store.is_seen(search_id, "linkedin", "j-1") is True
+    assert store.is_seen(search_id, "indeed", "j-2") is True
+    # The keyword dict is persisted on the same search row.
+    assert _fetch_keywords(db, search_id) == keywords
