@@ -124,6 +124,43 @@ def test_update_search_keywords_persists(tmp_path):
     assert json.loads(rows[0][0]) == {"search_term": "golang", "hours_old": 24}
 
 
+def test_update_search_params_overrides_in_place(tmp_path):
+    db = str(tmp_path / "params.db")
+    store = SqliteStore(db)
+    cid = store.upsert_criteria("go roles")
+    sid = store.add_search(
+        cid, SearchParameters(["linkedin"], "go", "Cairo", hours_old=12)
+    )
+    store.mark_seen(sid, "linkedin", "j-1")
+    store.mark_polled(sid)
+    store.touch_search(sid, next_poll_at=500.0)
+
+    store.update_search_params(
+        sid, SearchParameters(["linkedin"], "golang", "Riyadh", is_remote=True)
+    )
+
+    row = next(s for s in store.list_searches() if s.id == sid)
+    assert row.params.search_term == "golang"
+    assert row.params.location == "Riyadh"
+    assert row.params.is_remote is True
+    # Only the params changed: id, criteria, enabled state, schedule, and
+    # poll/dedup history all survive the edit untouched.
+    assert row.criteria_id == cid
+    assert row.enabled is True
+    assert store.get_next_poll_due(now=100.0) == []  # schedule kept (500 > 100)
+    assert store.get_next_poll_due(now=500.0) == [sid]
+    assert store.has_polled(sid) is True
+    assert store.is_seen(sid, "linkedin", "j-1") is True
+    assert store.is_seen(sid, "linkedin", "j-2") is False
+
+
+def test_update_search_params_unknown_id_is_no_op(tmp_path):
+    store = SqliteStore(str(tmp_path / "noop.db"))
+    # Mirrors mark_polled/cancel_search: unknown ids never raise.
+    store.update_search_params("missing", SearchParameters(["linkedin"], "x", "y"))
+    assert store.list_searches() == []
+
+
 def test_set_suitability_updates_seen_jobs(tmp_path):
     db = str(tmp_path / "t.db")
     store = SqliteStore(db)

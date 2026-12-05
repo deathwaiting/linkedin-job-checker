@@ -164,11 +164,29 @@ class SqliteStore(Store):
         ]
 
     def update_search_keywords(self, search_id: str, keywords: dict[str, Any]) -> None:
-        """Overwrite the keyword overrides stored for ``search_id``."""
+        """Record the keyword overrides on the search row.
+
+        Introspection only: what scraping reads is the row's
+        ``params_json``, overwritten via :meth:`update_search_params`.
+        """
         with self._lock, self._conn:
             self._conn.execute(
                 "UPDATE searches SET keywords_json = ? WHERE id = ?",
                 (json.dumps(keywords), search_id),
+            )
+
+    def update_search_params(self, search_id: str, params: SearchParameters) -> None:
+        """Overwrite the search row's params; every other column stays.
+
+        Only ``params_json`` is written — id, criteria, keywords record,
+        enabled state, schedule, and dedup history are untouched — so
+        the next poll scrapes with the new parameters while everything
+        already seen stays seen.
+        """
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE searches SET params_json = ? WHERE id = ?",
+                (json.dumps(asdict(params)), search_id),
             )
 
     def cancel_search(self, search_id: str) -> None:

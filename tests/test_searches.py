@@ -124,13 +124,60 @@ def test_update_keywords_mutates_in_place_preserving_dedup(tmp_path):
     keywords_dict = {"search_term": "golang", "hours_old": 24}
     asyncio.run(update_keywords(store, search_id, keywords_dict))
 
-    # In place: same single row, same id, params untouched, still enabled.
+    # In place: same single row, same id, still enabled.
     searches = store.list_searches()
     assert len(searches) == 1
     assert searches[0].id == search_id
-    assert searches[0].params.search_term != "golang"  # params are not the keywords
+    assert searches[0].enabled is True
+    # The overrides land on the persisted params — what poll_one scrapes
+    # with — while unspecified fields keep their current values.
+    assert searches[0].params.search_term == "golang"
+    assert searches[0].params.hours_old == 24
+    assert searches[0].params.site_name == ["linkedin"]
+    assert searches[0].params.location == "Egypt"
     # The dedup base survives: previously seen jobs stay seen.
     assert store.is_seen(search_id, "linkedin", "j-1") is True
     assert store.is_seen(search_id, "indeed", "j-2") is True
-    # The keyword dict is persisted on the same search row.
+    # The keyword dict is still persisted on the same search row.
     assert _fetch_keywords(db, search_id) == keywords_dict
+
+
+def test_update_keywords_accepts_plain_string_term():
+    store = SqliteStore(":memory:")
+    llm = StubLLM(TranslatedStructure(boards=["linkedin"], regions=["Egypt"]))
+    search_id = asyncio.run(create_searches_from_criteria(store, llm, "go roles"))[0]
+
+    # What /set-job-search-keywords <id> <text ...> sends: the whole text
+    # after the id is the new search term, verbatim.
+    asyncio.run(update_keywords(store, search_id, "senior backend golang"))
+
+    search = store.list_searches()[0]
+    assert search.id == search_id
+    assert search.params.search_term == "senior backend golang"
+    # Only the term changed; every other field is untouched.
+    assert search.params.site_name == ["linkedin"]
+    assert search.params.location == "Egypt"
+    assert search.params.job_type is None
+
+
+def test_update_keywords_rejects_bad_input():
+    store = SqliteStore(":memory:")
+    llm = StubLLM(TranslatedStructure(boards=["linkedin"], regions=["Egypt"]))
+    search_id = asyncio.run(create_searches_from_criteria(store, llm, "go roles"))[0]
+
+    # A keyword edit must fail loudly, never land as a silent no-op:
+    # unknown fields, wrong value types, and empty terms all raise.
+    with pytest.raises(ValueError, match="unknown keyword fields: bogus"):
+        asyncio.run(update_keywords(store, search_id, {"bogus": 1}))
+    with pytest.raises(ValueError, match="search_term"):
+        asyncio.run(update_keywords(store, search_id, {"search_term": "  "}))
+    with pytest.raises(ValueError, match="invalid hours_old"):
+        asyncio.run(update_keywords(store, search_id, {"hours_old": "day"}))
+    with pytest.raises(ValueError, match="unknown search"):
+        asyncio.run(update_keywords(store, "no-such-id", "golang"))
+
+    # Nothing leaked into the row through any of the failed edits.
+    search = store.list_searches()[0]
+    assert search.params.search_term == "engineer"
+    assert search.params.hours_old is None
+    assert search.params.site_name == ["linkedin"]

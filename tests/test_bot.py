@@ -276,10 +276,66 @@ def test_set_keywords_parses_and_updates(tmp_path: Path) -> None:
         )
     )
     assert reply is not None
+    # The overrides take effect: the persisted params (what poll_one
+    # scrapes with) carry them, unspecified fields untouched.
+    search = store.list_searches()[0]
+    assert search.params.search_term == "golang"
+    assert search.params.hours_old == 24
+    assert search.params.site_name == ["linkedin", "indeed"]
+    assert search.params.location == "Egypt"
     assert _fetch_keywords(db, search_id) == {
         "search_term": "golang",
         "hours_old": 24,
     }
+
+
+def test_set_keywords_plain_string_replaces_term(tmp_path: Path) -> None:
+    # /set-job-search-keywords <id> senior backend golang: the text after
+    # the id is the new search_term verbatim.
+    db = str(tmp_path / "plain-keywords.db")
+    store = _one_search_store(db)
+    search_id = store.list_searches()[0].id
+    reply = asyncio.run(
+        set_job_search_keywords_command(
+            store, OWNER, f"{search_id} senior backend golang"
+        )
+    )
+    assert reply is not None
+    search = store.list_searches()[0]
+    assert search.params.search_term == "senior backend golang"
+    assert search.params.site_name == ["linkedin", "indeed"]
+    assert _fetch_keywords(db, search_id) == {"search_term": "senior backend golang"}
+
+
+def test_set_keywords_mixed_tokens_get_usage(tmp_path: Path) -> None:
+    # Mixing plain tokens with key=value tokens is ambiguous: usage hint.
+    db = str(tmp_path / "mixed-keywords.db")
+    store = _one_search_store(db)
+    search_id = store.list_searches()[0].id
+    reply = asyncio.run(
+        set_job_search_keywords_command(
+            store, OWNER, f"{search_id} golang hours_old=24"
+        )
+    )
+    assert reply is not None
+    assert "usage" in reply.lower()
+    assert store.list_searches()[0].params.search_term == "go engineer"
+    assert _fetch_keywords(db, search_id) == {}
+
+
+def test_set_keywords_unknown_field_reports_error(tmp_path: Path) -> None:
+    # An override naming a non-overridable field fails loudly instead of
+    # silently doing nothing.
+    db = str(tmp_path / "unknown-field.db")
+    store = _one_search_store(db)
+    search_id = store.list_searches()[0].id
+    reply = asyncio.run(
+        set_job_search_keywords_command(store, OWNER, f"{search_id} bogus=golang")
+    )
+    assert reply is not None
+    assert "bogus" in reply
+    assert store.list_searches()[0].params.search_term == "go engineer"
+    assert _fetch_keywords(db, search_id) == {}
 
 
 def test_set_keywords_usage_on_bad_args(tmp_path: Path) -> None:

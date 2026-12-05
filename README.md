@@ -60,7 +60,7 @@ Recognized boards: `linkedin`, `indeed`, `bayt`, `zip_recruiter`,
 | `/start` | Register the sending chat as the bot's owner. The first chat wins; every other chat is silently ignored. |
 | `/set-criteria <text>` | Create job searches from your criteria text, optionally with a resume attached to the same message. Append-only: existing searches are never changed or deleted. With neither text nor attachment, the bot replies with a usage hint. |
 | `/list-job-search` | List every search: id, enabled/cancelled state, and resolved parameters. |
-| `/set-job-search-keywords <search-id> <key=value> ...` | Store keyword overrides for one search, e.g. `search_term=golang hours_old=24` (`true`/`false` → bool, digits → int; values may not contain spaces). Overrides are persisted but not applied to scraping yet — see [limitations](#limitations). |
+| `/set-job-search-keywords <search-id> <keywords>` | Edit one search's scrape keywords. The text after the id becomes the new `search_term` verbatim — e.g. `/set-job-search-keywords <id> senior backend golang` — or `key=value` tokens override individual fields (`search_term=golang hours_old=24`; `true`/`false` → bool, digits → int; values may not contain spaces). The next poll scrapes with the edited keywords. Dedup history is kept, so jobs already notified are never re-notified. `site_name` (the boards) is not overridable. |
 | `/cancel-job-search <search-id>` | Disable a search. Its dedup history is kept, so jobs it already notified about can never be re-notified. |
 
 ## Resumes
@@ -92,9 +92,6 @@ ellipsis marking any cut.
 - **At-most-once notifications.** A posting is recorded as seen *before*
   it is judged: if the process dies mid-judge or Telegram delivery fails,
   that notification is lost rather than re-sent later.
-- **Keyword overrides are stored, not applied.** `/set-job-search-keywords`
-  persists `key=value` pairs with the search row, but they are not yet
-  merged into the parameters used at poll time.
 - **No OCR.** Scanned PDF resumes are unsupported.
 
 ## Development

@@ -119,40 +119,50 @@ def _format_search(search: Search) -> str:
 async def set_job_search_keywords_command(
     store: Store, chat_id: int, args: str
 ) -> str | None:
-    """Overwrite one search's keywords from ``<id> <key=value> ...`` args."""
+    """Overwrite one search's keywords: ``<id> <keywords>`` or ``<id> <k=v>``."""
     if not is_owner(store, chat_id):
         return None
     parsed = _parse_keywords_args(args)
     if parsed is None:
         return (
-            "Usage: /set-job-search-keywords <search-id> <key=value> ...\n"
-            "Example: /set-job-search-keywords <id> search_term=golang hours_old=24"
+            "Usage: /set-job-search-keywords <search-id> <keywords>\n"
+            "Example: /set-job-search-keywords <id> senior backend golang\n"
+            "or: /set-job-search-keywords <id> search_term=golang hours_old=24"
         )
     search_id, keywords = parsed
     if not _search_exists(store, search_id):
         return UNKNOWN_SEARCH_TEXT.format(search_id=search_id)
-    await update_keywords(store, search_id, keywords)
+    try:
+        await update_keywords(store, search_id, keywords)
+    except ValueError as error:  # unknown keyword fields / bad values
+        return f"Could not update keywords for {search_id}: {error}"
     return f"Updated keywords for {search_id}."
 
 
-def _parse_keywords_args(args: str) -> tuple[str, dict[str, Any]] | None:
-    """Parse ``<id> <key=value> ...`` into ``(search_id, keywords)``.
+def _parse_keywords_args(args: str) -> tuple[str, str | dict[str, Any]] | None:
+    """Parse ``<id> <keywords>`` into ``(search_id, keywords)``.
 
-    Every token after the id must be ``key=value`` (whitespace-split, so
-    values may not contain spaces). Returns ``None`` on any bad token or
-    when there is no id or no keyword pairs at all.
+    Two accepted shapes. ``key=value`` tokens — every token after the id
+    carrying ``=`` — build a dict (whitespace-split, so values may not
+    contain spaces). Otherwise the whole remainder after the id is the
+    new ``search_term`` verbatim. Mixing the two shapes, a bare id, or
+    empty input returns ``None``.
     """
     tokens = args.split()
     if len(tokens) < 2:
         return None
-    search_id = tokens[0]
-    keywords: dict[str, Any] = {}
-    for token in tokens[1:]:
-        key, sep, value = token.partition("=")
-        if not sep or not key:
-            return None
-        keywords[key] = _coerce_keyword_value(value)
-    return search_id, keywords
+    search_id, rest = tokens[0], tokens[1:]
+    if all("=" in token for token in rest):
+        keywords: dict[str, Any] = {}
+        for token in rest:
+            key, sep, value = token.partition("=")
+            if not sep or not key:
+                return None
+            keywords[key] = _coerce_keyword_value(value)
+        return search_id, keywords
+    if any("=" in token for token in rest):
+        return None  # mixed key=value and plain tokens
+    return search_id, " ".join(rest)
 
 
 def _coerce_keyword_value(value: str) -> Any:

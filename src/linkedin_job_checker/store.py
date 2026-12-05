@@ -68,7 +68,23 @@ class Store(Protocol):
         ...
 
     def update_search_keywords(self, search_id: str, keywords: dict[str, Any]) -> None:
-        """Overwrite ``search_id``'s keyword overrides in place."""
+        """Record ``keywords`` on ``search_id``'s row for introspection.
+
+        This is a debugging record of the last keyword edit, not what
+        scraping reads: the effective scrape parameters live in the
+        search's ``params`` and change via :meth:`update_search_params`
+        (or :mod:`~linkedin_job_checker.searches`, which drives both).
+        """
+        ...
+
+    def update_search_params(self, search_id: str, params: SearchParameters) -> None:
+        """Overwrite ``search_id``'s persisted scrape parameters in place.
+
+        Only the params change: the search keeps its id, criteria,
+        enabled state, and schedule — and its dedup history is keyed on
+        ``(board, board_job_id)``, so a keyword edit can never cause an
+        already-seen job to be re-notified.
+        """
         ...
 
     def cancel_search(self, search_id: str) -> None:

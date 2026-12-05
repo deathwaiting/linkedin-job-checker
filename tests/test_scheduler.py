@@ -13,6 +13,7 @@ from linkedin_job_checker.notify import format_notification
 from linkedin_job_checker.parameters import SearchParameters
 from linkedin_job_checker.scheduler import poll_one, run
 from linkedin_job_checker.scraper import JobPosting, ScrapeRateLimited
+from linkedin_job_checker.searches import update_keywords
 from linkedin_job_checker.sqlite_store import SqliteStore
 
 CRITERIA = "go roles in Egypt"
@@ -352,6 +353,37 @@ def test_llm_error_for_one_search_does_not_kill_the_loop(caplog):
     assert notifier.sent == [format_notification(java_posting)]
     # The healthy search was rescheduled; the failing one stays due.
     assert store.get_next_poll_due(1_000.0) == [go_id]
+
+
+def test_keyword_edit_drives_next_scrape_without_renotifying():
+    # Regression for /set-job-search-keywords: the edit used to be stored
+    # where nothing reads it — a silent no-op. It must land on the
+    # persisted params (so the next poll scrapes with the edited term)
+    # while the dedup history survives: dedup keys on
+    # (board, board_job_id), so a seen posting is never re-judged or
+    # re-notified just because its search's keywords changed.
+    store = SqliteStore(":memory:")
+    search_id = _seed_search(store)  # search_term "go"
+    first = StubScraper([_posting("j-1")])
+    seed_llm = StubJudge()  # zero verdicts: any judge call fails the test
+    seed_notifier = StubNotifier()
+    asyncio.run(poll_one(store, first, seed_llm, seed_notifier, search_id, CRITERIA))
+    assert first.calls[0].search_term == "go"  # pre-edit scrape
+
+    asyncio.run(update_keywords(store, search_id, "golang cairo remote"))
+
+    # j-1 is re-surfaced (already seen) and j-2 is brand new: only j-2
+    # may be judged and notified, and the scrape must use the new term.
+    second = StubScraper([_posting("j-1"), _posting("j-2")])
+    llm = StubJudge((True, "matches"))
+    notifier = StubNotifier()
+    asyncio.run(poll_one(store, second, llm, notifier, search_id, CRITERIA))
+
+    assert second.calls[0].search_term == "golang cairo remote"  # the edit applied
+    assert llm.calls == [("Go backend role", CRITERIA)]  # j-2 only: j-1 skipped
+    assert notifier.sent == [format_notification(_posting("j-2"))]
+    assert store.is_seen(search_id, "linkedin", "j-1") is True
+    assert store.is_seen(search_id, "linkedin", "j-2") is True
 
 
 def test_bot_send_error_does_not_kill_the_loop():
