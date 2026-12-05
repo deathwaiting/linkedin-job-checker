@@ -37,6 +37,7 @@ ENV PATH="/app/.venv/bin:$PATH"
 ENV TELEGRAM_BOT_TOKEN="" \
     OPENROUTER_API_KEY="" \
     OPENROUTER_MODEL="deepseek/deepseek-v4-pro-0813" \
+    OPENROUTER_API_BASE="https://openrouter.ai/api/v1" \
     JOB_SITES="linkedin,indeed,bayt" \
     POLL_MIN_MINUTES="20" \
     POLL_MAX_MINUTES="45" \

@@ -27,8 +27,9 @@ from linkedin_job_checker.async_boundary import run_blocking
 from linkedin_job_checker.config import Config
 from linkedin_job_checker.models import ALLOWED_BOARDS, TranslatedStructure
 
-#: OpenRouter's OpenAI-compatible chat-completions endpoint.
-CHAT_COMPLETIONS_URL = "https://openrouter.ai/api/v1/chat/completions"
+#: OpenRouter's chat-completions endpoint, relative to the configurable
+#: ``OPENROUTER_API_BASE`` (defaults to ``https://openrouter.ai/api/v1``).
+CHAT_COMPLETIONS_PATH = "/chat/completions"
 #: HTTP timeout, in seconds, for one chat-completions request.
 HTTP_TIMEOUT_SECONDS = 60
 #: Attempts for ``translate``: one call plus exactly one retry on a
@@ -89,11 +90,15 @@ class LLMClient:
                 raise TypeError("model must not be passed when source is a Config")
             self._api_key = source.openrouter_api_key
             self._model = source.openrouter_model
+            self._api_base = source.openrouter_api_base.rstrip("/")
         else:
             if model is None:
                 raise TypeError("model is required when source is an api key")
             self._api_key = source
             self._model = model
+            from linkedin_job_checker.config import DEFAULT_OPENROUTER_API_BASE
+
+            self._api_base = DEFAULT_OPENROUTER_API_BASE
 
     async def translate(self, criteria: str, resume: str | None) -> TranslatedStructure:
         """Translate ``criteria`` (plus optional ``resume`` text) into a structure.
@@ -132,7 +137,7 @@ class LLMClient:
     async def _complete(self, messages: list[dict[str, str]]) -> str:
         """Run one blocking chat completion off the event loop."""
         return await run_blocking(
-            _chat_completions, self._api_key, self._model, messages
+            _chat_completions, self._api_key, self._model, self._api_base, messages
         )
 
 
@@ -223,7 +228,9 @@ def _assistant_content(body: Any) -> str:
     return content
 
 
-def _chat_completions(api_key: str, model: str, messages: list[dict[str, str]]) -> str:
+def _chat_completions(
+    api_key: str, model: str, api_base: str, messages: list[dict[str, str]]
+) -> str:
     """POST one chat-completions request to OpenRouter (blocking).
 
     Synchronous on purpose: callers must run it through
@@ -232,7 +239,7 @@ def _chat_completions(api_key: str, model: str, messages: list[dict[str, str]]) 
     awaiting caller unchanged.
     """
     request = urllib.request.Request(
-        CHAT_COMPLETIONS_URL,
+        api_base + CHAT_COMPLETIONS_PATH,
         data=json.dumps(
             {
                 "model": model,

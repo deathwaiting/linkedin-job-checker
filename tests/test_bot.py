@@ -267,9 +267,7 @@ def test_set_criteria_network_failure_gets_friendly_reply() -> None:
         ) -> TranslatedStructure:
             raise urllib.error.URLError("openrouter unreachable")
 
-    reply = asyncio.run(
-        set_criteria_command(store, DownLLM(), OWNER, "go roles", None)
-    )
+    reply = asyncio.run(set_criteria_command(store, DownLLM(), OWNER, "go roles", None))
     assert reply is not None
     assert "rephrase" in reply.lower()
     assert len(store.list_searches()) == 1
@@ -343,8 +341,7 @@ def test_list_job_search_chunks_long_lists() -> None:
     # No chunk boundary ever falls inside a search block: every message
     # but the last ends with a complete block (its last line).
     assert all(
-        text.rsplit("\n", 1)[-1].startswith("  job_type:")
-        for text in reply[:-1]
+        text.rsplit("\n", 1)[-1].startswith("  job_type:") for text in reply[:-1]
     )
 
 

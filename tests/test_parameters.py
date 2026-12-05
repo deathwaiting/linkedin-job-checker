@@ -118,9 +118,7 @@ def test_materialize_caps_total_searches(monkeypatch):
     )
     params = materialize(s, cfg)
     assert len(params) == MAX_SEARCHES
-    assert [p.location for p in params] == [
-        f"region-{i}" for i in range(MAX_SEARCHES)
-    ]
+    assert [p.location for p in params] == [f"region-{i}" for i in range(MAX_SEARCHES)]
 
 
 def test_materialize_prefixes_seniority_and_passes_empty_lists(monkeypatch):

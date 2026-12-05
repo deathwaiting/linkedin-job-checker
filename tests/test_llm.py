@@ -23,13 +23,13 @@ def _patch_chat(monkeypatch, responses):
     """Replace ``llm._chat_completions`` (the HTTP post) with a canned recorder.
 
     Each canned response is consumed in order; the returned call log records
-    one ``(api_key, model, messages)`` tuple per request, so tests can pin
-    the request count (translate retries exactly once, judge never).
+    one ``(api_key, model, api_base, messages)`` tuple per request, so tests
+    can pin the request count (translate retries exactly once, judge never).
     """
     calls = []
 
-    def fake_chat(api_key, model, messages):
-        calls.append((api_key, model, messages))
+    def fake_chat(api_key, model, api_base, messages):
+        calls.append((api_key, model, api_base, messages))
         if not responses:
             raise AssertionError("unexpected extra LLM call")
         return responses.pop(0)
@@ -91,7 +91,7 @@ def test_translate_sends_criteria_and_resume_in_messages(monkeypatch):
     calls = _patch_chat(monkeypatch, [STRUCTURE_JSON])
     client = LLMClient("test-key", "test-model")
     asyncio.run(client.translate("go roles", "Golang developer, 5 years"))
-    _api_key, _model, messages = calls[0]
+    _api_key, _model, _api_base, messages = calls[0]
     user = messages[-1]["content"]
     assert "go roles" in user
     assert "Golang developer, 5 years" in user
@@ -136,9 +136,30 @@ def test_client_from_config_forwards_key_and_model(monkeypatch):
     calls = _patch_chat(monkeypatch, ['{"suitable": true, "reason": "x"}'])
     client = LLMClient(config)
     asyncio.run(client.judge("desc", "criteria"))
-    api_key, model, _messages = calls[0]
+    api_key, model, api_base, _messages = calls[0]
     assert api_key == "key-1"
     assert model == "model-1"
+    assert api_base == "https://openrouter.ai/api/v1"
+
+
+def test_client_forwards_custom_api_base(monkeypatch):
+    config = Config(
+        telegram_bot_token="t",
+        openrouter_api_key="key-1",
+        openrouter_model="model-1",
+        openrouter_api_base="https://proxy.example.com/openrouter/v1/",
+    )
+    calls = _patch_chat(monkeypatch, ['{"suitable": true, "reason": "x"}'])
+    client = LLMClient(config)
+    asyncio.run(client.judge("desc", "criteria"))
+    _api_key, _model, api_base, _messages = calls[0]
+    # trailing slash normalized away
+    assert api_base == "https://proxy.example.com/openrouter/v1"
+
+
+def test_chat_completions_composes_url_from_base():
+    url = "https://openrouter.ai/api/v1" + llm.CHAT_COMPLETIONS_PATH
+    assert url == "https://openrouter.ai/api/v1/chat/completions"
 
 
 def test_client_rejects_api_key_without_model():
@@ -174,11 +195,14 @@ def test_chat_completions_posts_openai_compatible_request(monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
 
     content = llm._chat_completions(
-        "key-9", "model-9", [{"role": "user", "content": "hi"}]
+        "key-9",
+        "model-9",
+        "https://openrouter.ai/api/v1",
+        [{"role": "user", "content": "hi"}],
     )
 
     assert content == "hi"
-    assert captured["url"] == llm.CHAT_COMPLETIONS_URL
+    assert captured["url"] == "https://openrouter.ai/api/v1" + llm.CHAT_COMPLETIONS_PATH
     assert captured["headers"]["Authorization"] == "Bearer key-9"
     assert captured["timeout"] == llm.HTTP_TIMEOUT_SECONDS
     assert captured["body"]["model"] == "model-9"

@@ -49,6 +49,7 @@ secrets the process exits immediately with a clear error.
 | `TELEGRAM_BOT_TOKEN` | **yes** | — | Bot token from [@BotFather](https://t.me/BotFather). |
 | `OPENROUTER_API_KEY` | **yes** | — | OpenRouter API key; used for both translation and judging. |
 | `OPENROUTER_MODEL` | no | `deepseek/deepseek-v4-pro-0813` | OpenRouter model id for both LLM calls. |
+| `OPENROUTER_API_BASE` | no | `https://openrouter.ai/api/v1` | Base URL for the OpenRouter API (e.g. a proxy or gateway). |
 | `JOB_SITES` | no | `linkedin,indeed,bayt` | Comma-separated boards the bot may scrape; the LLM's board picks are clipped to this list. |
 | `POLL_MIN_MINUTES` | no | `20` | Lower bound of the randomized poll interval, in minutes. |
 | `POLL_MAX_MINUTES` | no | `45` | Upper bound. Startup fails if the minimum exceeds the maximum. |

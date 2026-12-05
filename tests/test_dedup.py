@@ -174,9 +174,7 @@ def test_overlapping_searches_notify_the_same_job_once() -> None:
     """
     store = SqliteStore(":memory:")
     criteria_id = store.upsert_criteria(CRITERIA)
-    go_id = store.add_search(
-        criteria_id, SearchParameters(["linkedin"], "go", "Cairo")
-    )
+    go_id = store.add_search(criteria_id, SearchParameters(["linkedin"], "go", "Cairo"))
     golang_id = store.add_search(
         criteria_id, SearchParameters(["linkedin"], "golang", "Cairo")
     )

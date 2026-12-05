@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 DEFAULT_JOB_SITES: list[str] = ["linkedin", "indeed", "bayt"]
 #: Default OpenRouter model (``OPENROUTER_MODEL`` in env).
 DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4-pro-0813"
+#: Default OpenRouter API base URL (``OPENROUTER_API_BASE`` in env).
+DEFAULT_OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
 #: Default lower/upper poll cadence bounds, in minutes.
 DEFAULT_POLL_MIN_MINUTES = 20
 DEFAULT_POLL_MAX_MINUTES = 45
@@ -27,6 +29,7 @@ class Config:
     telegram_bot_token: str
     openrouter_api_key: str
     openrouter_model: str = DEFAULT_OPENROUTER_MODEL
+    openrouter_api_base: str = DEFAULT_OPENROUTER_API_BASE
     job_sites: list[str] = field(default_factory=lambda: list(DEFAULT_JOB_SITES))
     poll_min_minutes: int = DEFAULT_POLL_MIN_MINUTES
     poll_max_minutes: int = DEFAULT_POLL_MAX_MINUTES
@@ -79,6 +82,9 @@ def load_config() -> Config:
         telegram_bot_token=telegram_bot_token,
         openrouter_api_key=openrouter_api_key,
         openrouter_model=_read_str("OPENROUTER_MODEL", DEFAULT_OPENROUTER_MODEL),
+        openrouter_api_base=_read_str(
+            "OPENROUTER_API_BASE", DEFAULT_OPENROUTER_API_BASE
+        ),
         job_sites=_parse_job_sites(os.environ.get("JOB_SITES")),
         poll_min_minutes=poll_min_minutes,
         poll_max_minutes=poll_max_minutes,
