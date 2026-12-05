@@ -8,6 +8,7 @@ dispatcher (Telegram command surface) and the poll scheduler
 from __future__ import annotations
 
 import asyncio
+import logging
 
 from aiogram import Bot
 
@@ -18,6 +19,8 @@ from linkedin_job_checker.scheduler import run
 from linkedin_job_checker.scraper import scrape
 from linkedin_job_checker.sqlite_store import SqliteStore
 from linkedin_job_checker.store import Store
+
+logger = logging.getLogger(__name__)
 
 
 class TelegramNotifier:
@@ -33,11 +36,19 @@ class TelegramNotifier:
         self._store = store
 
     async def send(self, text: str) -> None:
-        """Deliver ``text`` to the registered chat, if any."""
+        """Deliver ``text`` to the registered chat, if any.
+
+        A delivery failure is logged and swallowed: a Telegram outage
+        must never take the scheduler down — the posting stays recorded
+        as seen, so a lost message is preferable to a dead loop.
+        """
         chat_id = self._store.get_active_chat_id()
         if chat_id is None:
             return
-        await self._bot.send_message(chat_id, text)
+        try:
+            await self._bot.send_message(chat_id, text)
+        except Exception:
+            logger.exception("failed to deliver notification to chat %s", chat_id)
 
 
 async def _amain(config: Config, store: SqliteStore) -> None:

@@ -9,6 +9,7 @@ schedule, backing off exponentially when a board rate-limits us.
 from __future__ import annotations
 
 import asyncio
+import logging
 import random
 import time
 from collections.abc import Awaitable, Callable
@@ -26,6 +27,8 @@ from linkedin_job_checker.store import Search, Store, SuitabilityState
 _IDLE_SLEEP_SECONDS = 30.0
 #: Ceiling for the exponential rate-limit backoff (24 hours).
 _BACKOFF_CAP_SECONDS = 24 * 60 * 60.0
+
+logger = logging.getLogger(__name__)
 
 #: One scrape call: search parameters in, postings out.
 Scraper = Callable[[SearchParameters], Awaitable[list[JobPosting]]]
@@ -89,6 +92,8 @@ async def poll_one(
         ScrapeRateLimited: the board rate-limited the scrape; propagated
             so the scheduler can back off. Nothing is seeded in that
             case, so a retry still seeds rather than notify.
+        Exception: any other poll failure (LLM response, send error) —
+            propagated to the caller; :func:`run` logs it and moves on.
     """
     postings = await scraper(_search(store, search_id).params)
     if not store.has_polled(search_id):
@@ -137,7 +142,9 @@ async def run(
     rate-limited search is *not* hot-retried: its ``next_poll_at`` is
     advanced by an exponentially growing backoff (one poll window,
     doubling per consecutive rate limit, capped at 24h) and the failure
-    count resets on the next successful poll.
+    count resets on the next successful poll. Any other failure while
+    polling one search (LLM error, Telegram send error, ...) is logged
+    and skipped — a single search can never kill the loop.
     """
     failures: dict[str, int] = {}
     while True:
@@ -161,6 +168,11 @@ async def run(
                 store.touch_search(
                     search_id, now + _backoff_seconds(config, failures[search_id])
                 )
+                continue
+            except Exception:
+                # Log-and-continue: one search's transient failure (LLM
+                # response, Telegram outage, ...) must not stop the others.
+                logger.exception("poll of search %s failed; continuing", search_id)
                 continue
             failures.pop(search_id, None)
             store.touch_search(search_id, now + _jitter_seconds(config))

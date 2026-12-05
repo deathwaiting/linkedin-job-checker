@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from linkedin_job_checker.config import Config
+from linkedin_job_checker.llm import LLMResponseError
 from linkedin_job_checker.notify import format_notification
 from linkedin_job_checker.parameters import SearchParameters
 from linkedin_job_checker.scheduler import poll_one, run
@@ -82,6 +83,48 @@ class StubNotifier:
 
     async def send(self, text: str) -> None:
         self.sent.append(text)
+
+
+class FlakyJudge:
+    """LLM stand-in that raises for one description and passes others."""
+
+    def __init__(self, bad_description: str) -> None:
+        self.calls: list[tuple[str, str]] = []
+        self._bad_description = bad_description
+
+    async def judge(self, description: str, criteria: str) -> tuple[bool, str]:
+        self.calls.append((description, criteria))
+        if description == self._bad_description:
+            raise LLMResponseError("judge: bad verdict JSON")
+        return (True, "matches")
+
+
+class ExplodingNotifier:
+    """Bot stand-in whose ``send`` always raises."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+        self.sent: list[str] = []
+
+    async def send(self, text: str) -> None:
+        self.sent.append(text)  # record the attempt before failing
+        raise self.error
+
+
+class PerSearchScraper:
+    """Scraper stand-in keyed on the search's ``search_term``.
+
+    ``get_next_poll_due`` orders due searches by id, so results cannot be
+    handed out positionally — they are mapped per search term instead.
+    """
+
+    def __init__(self, results: dict[str, list[JobPosting]]) -> None:
+        self.calls: list[SearchParameters] = []
+        self._results = results
+
+    async def __call__(self, params: SearchParameters) -> list[JobPosting]:
+        self.calls.append(params)
+        return self._results.get(params.search_term, [])
 
 
 def _recording_sleep(sleeps: list[float]) -> Any:
@@ -254,3 +297,91 @@ def test_rate_limited_search_backs_off_exponentially_without_notify():
     assert store.get_next_poll_due(start + 3 * base) == []
     assert search_id in store.get_next_poll_due(start + 3 * base + base * 2 + 1)
     assert len(sleeps) == 2
+
+
+def test_llm_error_for_one_search_does_not_kill_the_loop(caplog):
+    store = SqliteStore(":memory:")
+    go_id = _seed_search(store)  # criteria "go roles in Egypt"
+    java_criteria_id = store.upsert_criteria("java roles")
+    java_id = store.add_search(
+        java_criteria_id,
+        SearchParameters(["linkedin"], "java", "Alexandria"),
+    )
+    # Both searches have already been seeded by an earlier poll.
+    store.mark_polled(go_id)
+    store.mark_polled(java_id)
+    go_posting = _posting(description="go role desc")
+    java_posting = JobPosting(
+        board="linkedin",
+        board_job_id="j-9",
+        title="Java Engineer",
+        company="Beta",
+        job_url="https://jobs.example/9",
+        company_url="https://beta.example",
+        description="java role desc",
+    )
+    scraper = PerSearchScraper({"go": [go_posting], "java": [java_posting]})
+    # The judge raises LLMResponseError for the go posting but passes the
+    # java posting through — proving one search's LLM failure neither
+    # crashes the loop nor blocks the other search.
+    llm = FlakyJudge(bad_description="go role desc")
+    notifier = StubNotifier()
+    sleeps: list[float] = []
+    stops = iter([True])  # stop after the first processed cycle
+
+    with caplog.at_level("ERROR"):
+        asyncio.run(
+            run(
+                _config(),
+                store,
+                scraper,
+                llm,
+                notifier,
+                should_stop=lambda: next(stops),
+                now_fn=lambda: 1_000.0,
+                sleep_fn=_recording_sleep(sleeps),
+            )
+        )
+
+    # The failing search's error was logged (with its search id), not raised.
+    assert go_id in caplog.text
+    assert "LLMResponseError" in caplog.text
+    # Both searches were scraped; the healthy one judged and notified.
+    assert len(scraper.calls) == 2
+    assert len(llm.calls) == 2
+    assert notifier.sent == [format_notification(java_posting)]
+    # The healthy search was rescheduled; the failing one stays due.
+    assert store.get_next_poll_due(1_000.0) == [go_id]
+
+
+def test_bot_send_error_does_not_kill_the_loop():
+    store = SqliteStore(":memory:")
+    search_id = _seed_search(store)
+    store.mark_polled(search_id)
+    scraper = StubScraper([_posting()])
+    llm = StubJudge((True, "matches"))
+    notifier = ExplodingNotifier(RuntimeError("telegram is down"))
+    sleeps: list[float] = []
+    stops = iter([True])
+
+    asyncio.run(
+        run(
+            _config(),
+            store,
+            scraper,
+            llm,
+            notifier,
+            should_stop=lambda: next(stops),
+            now_fn=lambda: 1_000.0,
+            sleep_fn=_recording_sleep(sleeps),
+        )
+    )
+
+    # The notification send failed, but the loop lived on: the posting was
+    # judged and marked seen (before the send), so it can never be
+    # re-notified. The search stays due — poll_one aborted before the
+    # reschedule touch — and the already-seen posting makes the retry a
+    # harmless no-op.
+    assert len(llm.calls) == 1
+    assert store.is_seen(search_id, "linkedin", "j-1") is True
+    assert store.get_next_poll_due(1_000.0) == [search_id]
