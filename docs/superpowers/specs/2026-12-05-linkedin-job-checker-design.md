@@ -45,7 +45,7 @@ public/guest search APIs without credentials.
 
 ## Constraints
 
-- Language: **Python 3.10+** (JobSpy requires ≥3.10).
+- Language: **Python 3.11+** (JobSpy requires ≥3.10; aiogram 3.x + pydantic≥2.14 force the ≥3.11 floor).
 - Job search: **JobSpy** (`python-jobspy`), MIT-licensed, actively maintained.
 - Bot transport: **Telegram Bot API** via **aiogram**.
 - LLM: **OpenRouter** API (key + model name injected via env).

@@ -6,13 +6,13 @@
 
 **Architecture:** A single async Python process. Pydantic models define the translation contract and search parameters; a Store interface (SQLite impl) persists users/searches/jobs; an LLM client wraps OpenRouter for criteria translation and suitability judging; JobSpy runs in a thread; aiogram owns the bot; an async scheduler polls searches and drives notifications.
 
-**Tech Stack:** Python 3.10+, uv, aiogram, JobSpy (`python-jobspy`), OpenRouter (OpenAI-compatible HTTP), SQLite (stdlib + a driver), pydantic, pytest, ruff, mypy.
+**Tech Stack:** Python 3.11+, uv, aiogram, JobSpy (`python-jobspy`), OpenRouter (OpenAI-compatible HTTP), SQLite (stdlib + a driver), pydantic, pytest, ruff, mypy.
 
 **Spec:** `docs/superpowers/specs/2026-12-05-linkedin-job-checker-design.md`
 
 ## Global Constraints
 
-- Python ≥3.10 (JobSpy floor).
+- Python ≥3.11 (JobSpy needs ≥3.10; aiogram 3.x + pydantic≥2.14 force ≥3.11).
 - Runtime: single async process; all blocking calls (`jobspy.scrape_jobs`, LLM HTTP, DOCX/PDF text extraction) MUST run via `asyncio.to_thread` — never directly on the event loop.
 - Only lattice env vars at runtime: `TELEGRAM_BOT_TOKEN`, `OPENROUTER_API_KEY`, `OPENROUTER_MODEL`, `JOB_SITES`, `POLL_MIN_MINUTES`, `POLL_MAX_MINUTES`, `DB_PATH`.
 - Secrets come from env only; never from source.
