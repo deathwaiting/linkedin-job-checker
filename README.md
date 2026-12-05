@@ -16,9 +16,11 @@ One async process runs everything:
   board — it never dumps the whole board on you.
 - **Backoff** — when a board answers with a rate limit (HTTP 429), that
   search backs off exponentially: one poll window, doubling per consecutive
-  failure, capped at 24 hours. Any other per-search failure (LLM outage,
-  Telegram error) is logged and backed off the same way; the loop keeps
-  running. Scrapes within one cycle are spaced 1–3 seconds apart, so a
+  failure, capped at 24 hours. Any other per-search failure (a scrape,
+  Telegram, or store error) is logged and backed off the same way; the loop
+  keeps running. An LLM judge failure on one posting is logged and skipped —
+  that posting is retried on the next poll and the rest of the batch still
+  goes out. Scrapes within one cycle are spaced 1–3 seconds apart, so a
   burst of due searches never hammers the boards back-to-back.
 
 ## Run it

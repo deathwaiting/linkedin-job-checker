@@ -230,11 +230,11 @@ def test_empty_description_falls_back_to_title_and_company():
     assert notifier.sent == [format_notification(_posting(description=""))]
 
 
-def test_judge_failure_leaves_posting_unseen():
-    # Regression (LLM judge failure silently loses postings): a posting is
-    # marked seen only AFTER a successful judge. A judge that raises leaves
-    # it unseen, so the next poll judges and notifies it — it is never
-    # silently swallowed by the dedup table.
+def test_judge_failure_leaves_posting_unseen(caplog):
+    # Regression (LLM judge failure silently loses postings): a posting
+    # is marked seen only AFTER a successful judge. A judge that raises
+    # leaves it unseen, so the next poll judges and notifies it — it is
+    # never silently swallowed by the dedup table.
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
     store.mark_polled(search_id)  # an earlier poll seeded the board
@@ -242,9 +242,12 @@ def test_judge_failure_leaves_posting_unseen():
     llm = FlakyJudge(bad_description="Go backend role")  # raises for j-1
     notifier = StubNotifier()
 
-    with pytest.raises(LLMResponseError):
+    with caplog.at_level("WARNING"):
         asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
 
+    # The judge failure was logged (with the posting id) and skipped —
+    # not raised — and the posting stays unseen for the next poll.
+    assert "j-1" in caplog.text
     assert notifier.sent == []
     assert store.is_seen(search_id, "linkedin", "j-1") is False  # not lost
 
@@ -257,6 +260,42 @@ def test_judge_failure_leaves_posting_unseen():
     )
     assert retry_llm.calls == [("Go backend role", CRITERIA)]
     assert notifier.sent == [format_notification(_posting())]
+
+
+def test_judge_failure_skips_posting_but_notifies_rest_of_batch(caplog):
+    # Regression (a judge failure aborts the whole batch): one posting's
+    # bad LLM response must not stop the rest of the poll. The failing
+    # posting is logged and skipped (stays unseen, retried next poll);
+    # the healthy one is judged and notified in the SAME poll.
+    store = SqliteStore(":memory:")
+    search_id = _seed_search(store)
+    store.mark_polled(search_id)
+    bad = _posting("j-1", description="go role desc")
+    good = _posting("j-2", description="java role desc")
+    scraper = StubScraper([bad, good])
+    llm = FlakyJudge(bad_description="go role desc")  # raises for j-1 only
+    notifier = StubNotifier()
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+
+    # The failing posting was logged and skipped; the healthy one was
+    # judged and notified on the same poll.
+    assert "j-1" in caplog.text
+    assert notifier.sent == [format_notification(good)]
+    assert store.is_seen(search_id, "linkedin", "j-1") is False  # retried later
+    assert store.is_seen(search_id, "linkedin", "j-2") is True
+
+    # Next poll: j-2 is seen (skipped); j-1 is retried with a healthy
+    # judge and notified exactly once.
+    retry_llm = StubJudge((True, "matches"))
+    asyncio.run(
+        poll_one(
+            store, StubScraper([bad, good]), retry_llm, notifier, search_id, CRITERIA
+        )
+    )
+    assert retry_llm.calls == [("go role desc", CRITERIA)]
+    assert notifier.sent == [format_notification(good), format_notification(bad)]
 
 
 def test_empty_first_poll_does_not_count_as_seeded():
@@ -488,7 +527,7 @@ def test_llm_error_for_one_search_does_not_kill_the_loop(caplog):
     sleeps: list[float] = []
     stops = iter([True])  # stop after the first processed cycle
 
-    with caplog.at_level("ERROR"):
+    with caplog.at_level("WARNING"):
         asyncio.run(
             run(
                 _config(),
@@ -502,18 +541,22 @@ def test_llm_error_for_one_search_does_not_kill_the_loop(caplog):
             )
         )
 
-    # The failing search's error was logged (with its search id), not raised.
+    # The failing posting's judge error was logged (with its posting and
+    # search ids) and skipped — not raised, and no other search affected.
     assert go_id in caplog.text
+    assert "j-1" in caplog.text  # the go posting's board_job_id
     assert "LLMResponseError" in caplog.text
     # Both searches were scraped; the healthy one judged and notified.
     assert len(scraper.calls) == 2
     assert len(llm.calls) == 2
     assert notifier.sent == [format_notification(java_posting)]
-    # The healthy search was rescheduled with jitter. The failing one is
-    # no longer hot-retried every idle cycle: it is backed off one poll
-    # window, due again only past that.
+    # Both searches completed their poll and were rescheduled with
+    # jitter — the failing posting alone did not back the search off
+    # (it is simply retried, unseen, on the next poll). Past the max
+    # jitter window, both are due again.
     assert store.get_next_poll_due(1_000.0) == []
-    assert go_id in store.get_next_poll_due(1_000.0 + 20 * 60)
+    assert go_id in store.get_next_poll_due(1_000.0 + 45 * 60)
+    assert java_id in store.get_next_poll_due(1_000.0 + 45 * 60)
 
 
 def test_keyword_edit_drives_next_scrape_without_renotifying():

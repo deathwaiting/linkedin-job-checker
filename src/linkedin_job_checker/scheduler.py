@@ -2,7 +2,8 @@
 
 :func:`poll_one` runs one search end to end — scrape, dedup against the
 store (this search *and* every other, so overlapping searches notify a
-job once), judge the new postings, notify on matches — while
+job once), judge the new postings (a per-posting judge failure is
+logged and skipped, never batch-fatal), notify on matches — while
 :func:`run` is the long-lived loop that keeps every enabled search on
 its own jittered schedule, backing off exponentially on any failure
 (rate limit or otherwise) and pacing scrapes so a burst of due
@@ -98,17 +99,19 @@ async def poll_one(
     Later polls judge each posting never seen before — under this
     search *or any other* (:meth:`Store.is_seen_anywhere`, so
     overlapping searches notify a job once) — and mark it seen only
-    *after* a successful judge: a judge failure raises and leaves the
-    posting unseen, so the next poll retries it instead of silently
-    dropping it.
+    *after* a successful judge. A posting whose judge fails (bad LLM
+    JSON, a transient outage) is logged and *skipped*: it stays unseen —
+    retried on the next poll, never silently dropped — and the rest of
+    the batch is still judged and notified on the same poll.
 
     Raises:
         ScrapeRateLimited: the board rate-limited the scrape; propagated
             so the scheduler can back off. Nothing is seeded in that
             case, so a retry still seeds rather than notify.
-        Exception: any other poll failure (LLM response, send error) —
-            propagated to the caller; :func:`run` logs it, backs off, and
-            moves on.
+        Exception: any other poll failure (a scrape, send, or store
+            error) — propagated to the caller; :func:`run` logs it,
+            backs off, and moves on. A judge failure never lands here:
+            it is contained per posting above.
     """
     postings = await scraper(_search(store, search_id).params)
     if not store.has_polled(search_id):
@@ -129,12 +132,27 @@ async def poll_one(
             # polls skip it without re-checking every other search.
             store.mark_seen(search_id, posting.board, posting.board_job_id)
             continue
-        suitable, _reason = await llm.judge(_judge_text(posting), criteria_text)
-        state: SuitabilityState = "SUITABLE" if suitable else "NOT_SUITABLE"
-        # Seen only after a successful judge; the send stays at-most-once
-        # (a crash between set_suitability and send loses one message).
-        store.mark_seen(search_id, posting.board, posting.board_job_id)
-        store.set_suitability(search_id, posting.board_job_id, state)
+        try:
+            suitable, _reason = await llm.judge(_judge_text(posting), criteria_text)
+            state: SuitabilityState = "SUITABLE" if suitable else "NOT_SUITABLE"
+            # Seen only after a successful judge; the send stays
+            # at-most-once (a crash between set_suitability and send
+            # loses one message).
+            store.mark_seen(search_id, posting.board, posting.board_job_id)
+            store.set_suitability(search_id, posting.board_job_id, state)
+        except Exception as exc:
+            # One posting's deterministic judge failure (bad JSON) must
+            # not abort the batch: the posting stays unseen and is
+            # retried on the next poll, never lost — while the rest of
+            # this poll continues below it.
+            logger.warning(
+                "judge failed for %s job %s (search %s); skipping: %r",
+                posting.board,
+                posting.board_job_id,
+                search_id,
+                exc,
+            )
+            continue
         if suitable:
             await bot.send(format_notification(posting))
 
@@ -174,11 +192,12 @@ async def run(
     advanced by an exponentially growing backoff (one poll window,
     doubling per consecutive rate limit, capped at 24h) and the failure
     count resets on the next successful poll. Any other failure while
-    polling one search (LLM error, Telegram send error, ...) is logged
-    and backed off the same way — a single search can neither kill the
-    loop nor get re-scraped every idle cycle. Scrapes within one cycle
-    are paced a random 1–3 seconds apart so a burst of due searches
-    never hits the boards back-to-back.
+    polling one search (a scrape, send, or store error — judge failures
+    are contained per posting inside :func:`poll_one`) is logged and
+    backed off the same way — a single search can neither kill the loop
+    nor get re-scraped every idle cycle. Scrapes within one cycle are
+    paced a random 1–3 seconds apart so a burst of due searches never
+    hits the boards back-to-back.
     """
     failures: dict[str, int] = {}
     while True:
