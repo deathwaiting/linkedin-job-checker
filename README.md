@@ -88,10 +88,11 @@ X-API-Key: <API_PASSWORD>
   "decision_reason", "fetched_at", "location", "date_posted",
   "is_remote" } ], "total": N }`, sorted by `id` descending
   (newest first). `decision` is `SUITABLE`, `NOT_SUITABLE`, or `UNKNOWN`
-  (a posting that was scraped but never judged). `fetched_at` is the
-  scrape/fetch time (ISO-8601 UTC, derived from the TSID `id`); `location`
-  is the posting's location; `date_posted` is the posting date
-  (`YYYY-MM-DD`); `is_remote` is `true`/`false`/`null`.
+  (a posting that was scraped but never judged). `fetched_at` is the time
+  the posting was first recorded (ISO-8601 UTC, derived from the TSID
+  `id`; `null` when the id is `0`); `location` is the posting's location;
+  `date_posted` is the posting date (`YYYY-MM-DD`); `is_remote` is
+  `true`/`false`/`null`.
 - **Pagination** — `limit` is clamped to `[1, 200]` (default `50`); `offset`
   defaults to `0`.
 - **`N/A` data** — postings recorded before this feature have no title,

@@ -282,3 +282,36 @@ def test_raised_blocked_without_rate_limit_propagates_unwrapped(monkeypatch):
     with pytest.raises(ValueError, match="geographic location blocked") as excinfo:
         asyncio.run(scrape(PARAMS))
     assert not isinstance(excinfo.value, ScrapeRateLimited)
+
+
+def test_scrape_normalizes_datetime_and_nat_date_posted(monkeypatch):
+    # A pandas Timestamp (datetime subclass) must collapse to a date-only
+    # string, and pandas NaT (missing datetime) must become "" not "NaT".
+    df = pd.DataFrame([
+        {
+            "site": "linkedin",
+            "id": "li-1",
+            "title": "Go Engineer",
+            "company": "Acme",
+            "job_url": "https://ex/1",
+            "description": None,
+            "location": "Cairo",
+            "date_posted": pd.Timestamp("2026-12-01 14:30:00"),
+            "is_remote": False,
+        },
+        {
+            "site": "linkedin",
+            "id": "li-2",
+            "title": "Backend",
+            "company": "Beta",
+            "job_url": "https://ex/2",
+            "description": None,
+            "location": "Cairo",
+            "date_posted": pd.NaT,
+            "is_remote": None,
+        },
+    ])
+    monkeypatch.setattr(scraper, "jobspy_scrape", lambda **kwargs: df)
+    postings = asyncio.run(scrape(PARAMS))
+    assert postings[0].date_posted == "2026-12-01"
+    assert postings[1].date_posted == ""

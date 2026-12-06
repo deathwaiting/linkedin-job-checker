@@ -148,6 +148,9 @@ async def poll_one(
                 posting.board_job_id,
                 title=posting.title,
                 job_url=posting.job_url,
+                location=posting.location,
+                date_posted=posting.date_posted,
+                is_remote=posting.is_remote,
             )
             continue
         try:

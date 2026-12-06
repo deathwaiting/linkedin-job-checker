@@ -104,10 +104,21 @@ def _first_text(row: Mapping[str, object], columns: tuple[str, ...]) -> str:
 
 
 def _date_text(value: object) -> str:
-    """ISO ``YYYY-MM-DD`` for a ``datetime.date`` cell, else ``""``."""
+    """ISO ``YYYY-MM-DD`` for a date-like cell, else ``""``.
+
+    JobSpy returns a ``datetime.date``, but a pandas ``Timestamp`` (a
+    ``datetime`` subclass) or ``NaT`` can leak through a DataFrame. A
+    ``datetime`` is collapsed to its date part; ``NaT`` (which is not a
+    ``date`` and stringifies to ``"NaT"``) and any other non-date value
+    map to ``""``.
+    """
+    if value != value:  # NaN / pandas NaT: a missing datetime
+        return ""
+    if isinstance(value, datetime.datetime):
+        return value.date().isoformat()
     if isinstance(value, datetime.date):
         return value.isoformat()
-    return _text(value)
+    return ""
 
 
 def _bool_or_none(value: object) -> bool | None:

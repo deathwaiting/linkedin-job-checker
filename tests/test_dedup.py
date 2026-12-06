@@ -226,3 +226,50 @@ def test_same_id_on_a_new_board_is_judged_again() -> None:
     _poll(store, scraper, llm, notifier, search_id)
     assert len(llm.calls) == 1
     assert len(notifier.sent) == 1
+
+
+def test_overlap_path_persists_location_date_and_remote() -> None:
+    """The cross-search dedup path also records the new audit metadata.
+
+    When an overlapping search re-surfaces a posting already seen under
+    another search, it marks the posting seen for itself (title + link)
+    without re-judging. That row must carry location/date/remote too, so
+    the audit API does not show ``null`` for a posting whose scrape had
+    the data.
+    """
+    store = SqliteStore(":memory:")
+    criteria_id = store.upsert_criteria(CRITERIA)
+    go_id = store.add_search(criteria_id, SearchParameters(["linkedin"], "go", "Cairo"))
+    golang_id = store.add_search(
+        criteria_id, SearchParameters(["linkedin"], "golang", "Cairo")
+    )
+    store.mark_polled(go_id)
+    store.mark_polled(golang_id)
+
+    def posting() -> JobPosting:
+        return JobPosting(
+            board="linkedin",
+            board_job_id="j-1",
+            title="Backend Engineer",
+            company="Acme",
+            job_url="https://jobs.example/j-1",
+            company_url="https://acme.example",
+            description="Go backend role",
+            location="Cairo, Egypt",
+            date_posted="2026-12-01",
+            is_remote=True,
+        )
+
+    scraper = RecordingScraper([posting()], [posting()])
+    llm = RecordingJudge((True, "matches"))
+    notifier = RecordingNotifier()
+
+    _poll(store, scraper, llm, notifier, go_id)  # judges + notifies j-1
+    _poll(store, scraper, llm, notifier, golang_id)  # overlap: skip, mark seen
+
+    # The overlap row (golang search) carries the metadata too.
+    rows = store.list_jobs(10, 0)
+    overlap_row = next(r for r in rows if r.board_job_id == "j-1")
+    assert overlap_row.location == "Cairo, Egypt"
+    assert overlap_row.date_posted == "2026-12-01"
+    assert overlap_row.is_remote is True
