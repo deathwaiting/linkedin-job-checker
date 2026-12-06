@@ -41,7 +41,10 @@ ENV TELEGRAM_BOT_TOKEN="" \
     JOB_SITES="linkedin,indeed,bayt" \
     POLL_MIN_MINUTES="20" \
     POLL_MAX_MINUTES="45" \
-    DB_PATH="/data/jobs.db"
+    DB_PATH="/data/jobs.db" \
+    API_PASSWORD="" \
+    API_PORT="8080" \
+    STAGGER_SECONDS="600"
 
 VOLUME /data
 

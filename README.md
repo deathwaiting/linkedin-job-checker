@@ -54,6 +54,9 @@ secrets the process exits immediately with a clear error.
 | `POLL_MIN_MINUTES` | no | `20` | Lower bound of the randomized poll interval, in minutes. |
 | `POLL_MAX_MINUTES` | no | `45` | Upper bound. Startup fails if the minimum exceeds the maximum. |
 | `DB_PATH` | no | `data/jobs.db` (`/data/jobs.db` in the image) | SQLite state file. |
+| `API_PASSWORD` | no | *(empty)* | Fixed password for the optional audit API. When empty, the API is not started. |
+| `API_PORT` | no | `8080` | Port for the audit API (only used when `API_PASSWORD` is set). |
+| `STAGGER_SECONDS` | no | `600` | Upper bound of the random delay applied to each search's first poll, spreading a batch out so it does not hit the boards back-to-back. |
 
 Recognized boards: `linkedin`, `indeed`, `bayt`, `zip_recruiter`,
 `glassdoor`, `google`, `seek`, `naukri`, `hellowork`, `bdjobs`.
@@ -67,6 +70,28 @@ Recognized boards: `linkedin`, `indeed`, `bayt`, `zip_recruiter`,
 | `/list-job-search` | List every search: id, enabled/cancelled state, and resolved parameters. |
 | `/set-job-search-keywords <search-id> <keywords>` | Edit one search's scrape keywords. The text after the id becomes the new `search_term` verbatim — e.g. `/set-job-search-keywords <id> senior backend golang` — or `key=value` tokens override individual fields (`search_term=golang hours_old=24`; `true`/`false` → bool, digits → int; values may not contain spaces). The next poll scrapes with the edited keywords. Dedup history is kept, so jobs already notified are never re-notified. `site_name` (the boards) is not overridable. |
 | `/cancel-job-search <search-id>` | Disable a search. Its dedup history is kept, so jobs it already notified about can never be re-notified. |
+
+## Audit API
+
+An optional, read-only HTTP API lists every job the bot has seen, with the
+judge's verdict and reason, so you can audit for false negatives. It is
+enabled only when `API_PASSWORD` is set; without it, no listener starts.
+
+```
+GET /jobs?limit=50&offset=0
+X-API-Key: <API_PASSWORD>
+```
+
+- **Auth** — the `X-API-Key` header must match `API_PASSWORD`, compared in
+  constant time. A missing or wrong key returns `401`.
+- **Response** — `{ "jobs": [ { "id", "title", "link", "decision",
+  "decision_reason" } ], "total": N }`, sorted by `id` descending
+  (newest first). `decision` is `SUITABLE`, `NOT_SUITABLE`, or `UNKNOWN`
+  (a posting that was scraped but never judged).
+- **Pagination** — `limit` is clamped to `[1, 200]` (default `50`); `offset`
+  defaults to `0`.
+- **`N/A` data** — postings recorded before this feature have no title,
+  link, or reason; those fields serialize as `null` (render them as `N/A`).
 
 ## Resumes
 
