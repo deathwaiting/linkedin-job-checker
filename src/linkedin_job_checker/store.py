@@ -157,6 +157,10 @@ class Store(Protocol):
         """Return job rows ordered by TSID ``id`` descending, paginated."""
         ...
 
+    def count_jobs(self) -> int:
+        """Return the total number of job rows (for the API's ``total``)."""
+        ...
+
     def restagger_due(self, now: float) -> None:
         """Re-jitter past-due enabled searches with a fresh stagger delay."""
         ...

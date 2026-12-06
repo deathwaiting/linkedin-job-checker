@@ -310,6 +310,12 @@ class SqliteStore(Store):
             for row in rows
         ]
 
+    def count_jobs(self) -> int:
+        """Return the total number of job rows."""
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) FROM jobs").fetchone()
+        return int(row[0])
+
     def restagger_due(self, now: float) -> None:
         """Re-jitter enabled, past-due searches by a fresh stagger delay.
 
