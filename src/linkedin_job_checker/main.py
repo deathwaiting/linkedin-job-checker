@@ -28,6 +28,21 @@ from linkedin_job_checker.store import Store
 logger = logging.getLogger(__name__)
 
 
+def configure_logging() -> None:
+    """Attach a stdout handler so logs reach ``docker logs``.
+
+    The application logs via the stdlib ``logging`` module but never
+    configured it, so Python's "last resort" handler (WARNING+ to stderr)
+    silently dropped every ``info``/``debug`` record — leaving the
+    container with no visible output. Configuring the root logger once at
+    startup routes all levels to stdout, which Docker captures.
+    """
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+
 class TelegramNotifier:
     """Adapter turning scheduler ``send`` calls into aiogram messages.
 
@@ -102,6 +117,7 @@ async def _amain(config: Config, store: SqliteStore) -> None:
 
 def main() -> None:
     """Load config and state, then serve until interrupted."""
+    configure_logging()
     config = load_config()
     store = SqliteStore(config.db_path)
     asyncio.run(_amain(config, store))
