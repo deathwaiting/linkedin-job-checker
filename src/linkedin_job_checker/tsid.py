@@ -61,3 +61,8 @@ def to_string(tsid: int) -> str:
         value, remainder = divmod(value, 32)
         chars.append(_CROCKFORD[remainder])
     return "".join(reversed(chars))
+
+
+def from_tsid(tsid: int) -> int:
+    """Return the Unix-millisecond timestamp encoded in ``tsid``'s high bits."""
+    return tsid >> _TIMESTAMP_SHIFT
