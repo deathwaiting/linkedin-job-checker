@@ -662,3 +662,29 @@ def test_seed_poll_stores_title_and_link():
     assert row.title == "Backend Engineer"
     assert row.job_url == "https://jobs.example/1"
     assert row.decision == "UNKNOWN"
+
+
+def test_poll_one_persists_location_date_and_remote():
+    store = SqliteStore(":memory:")
+    sid = _seed_search(store)
+    store.mark_polled(sid)  # skip the seed path; go straight to judging
+    posting = JobPosting(
+        board="linkedin",
+        board_job_id="j-1",
+        title="Backend Engineer",
+        company="Acme",
+        job_url="https://jobs.example/1",
+        company_url="https://acme.example",
+        description="Go backend role",
+        location="Cairo, Egypt",
+        date_posted="2026-12-01",
+        is_remote=True,
+    )
+    scraper = StubScraper([posting])
+    llm = StubJudge((True, "matches"))
+    notifier = StubNotifier()
+    asyncio.run(poll_one(store, scraper, llm, notifier, sid, CRITERIA))
+    row = store.list_jobs(10, 0)[0]
+    assert row.location == "Cairo, Egypt"
+    assert row.date_posted == "2026-12-01"
+    assert row.is_remote is True
