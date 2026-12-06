@@ -2,6 +2,7 @@
 
 import asyncio
 import dataclasses
+import datetime
 
 import pandas as pd
 import pytest
@@ -107,6 +108,41 @@ def test_scrape_calls_jobspy(monkeypatch):
 def test_scrape_maps_empty_dataframe_to_no_postings(monkeypatch):
     monkeypatch.setattr(scraper, "jobspy_scrape", lambda **kwargs: pd.DataFrame())
     assert asyncio.run(scrape(PARAMS)) == []
+
+
+def test_scrape_maps_location_date_and_remote(monkeypatch):
+    df = pd.DataFrame([
+        {
+            "site": "linkedin",
+            "id": "li-1",
+            "title": "Go Engineer",
+            "company": "Acme",
+            "job_url": "https://ex/1",
+            "description": None,
+            "location": "Cairo, Egypt",
+            "date_posted": datetime.date(2026, 12, 1),
+            "is_remote": True,
+        },
+        {
+            "site": "linkedin",
+            "id": "li-2",
+            "title": "Backend",
+            "company": "Beta",
+            "job_url": "https://ex/2",
+            "description": None,
+            "location": None,
+            "date_posted": None,
+            "is_remote": None,
+        },
+    ])
+    monkeypatch.setattr(scraper, "jobspy_scrape", lambda **kwargs: df)
+    postings = asyncio.run(scrape(PARAMS))
+    assert postings[0].location == "Cairo, Egypt"
+    assert postings[0].date_posted == "2026-12-01"
+    assert postings[0].is_remote is True
+    assert postings[1].location == ""
+    assert postings[1].date_posted == ""
+    assert postings[1].is_remote is None
 
 
 def test_scrape_propagates_unrelated_jobspy_errors(monkeypatch):

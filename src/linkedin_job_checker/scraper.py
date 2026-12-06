@@ -9,6 +9,7 @@ event loop) and folds the pandas ``DataFrame`` it returns into plain
 
 from __future__ import annotations
 
+import datetime
 import logging
 import math
 from collections.abc import Mapping
@@ -69,6 +70,9 @@ class JobPosting:
     job_url: str
     company_url: str
     description: str
+    location: str = ""
+    date_posted: str = ""
+    is_remote: bool | None = None
 
 
 def _is_rate_limited(message: str) -> bool:
@@ -99,6 +103,18 @@ def _first_text(row: Mapping[str, object], columns: tuple[str, ...]) -> str:
     return ""
 
 
+def _date_text(value: object) -> str:
+    """ISO ``YYYY-MM-DD`` for a ``datetime.date`` cell, else ``""``."""
+    if isinstance(value, datetime.date):
+        return value.isoformat()
+    return _text(value)
+
+
+def _bool_or_none(value: object) -> bool | None:
+    """The cell as a ``bool`` when it is one, else ``None`` (NaN/None)."""
+    return value if isinstance(value, bool) else None
+
+
 def _to_posting(row: Mapping[str, object]) -> JobPosting:
     """Map one JobSpy row onto a :class:`JobPosting`.
 
@@ -115,6 +131,9 @@ def _to_posting(row: Mapping[str, object]) -> JobPosting:
         job_url=_first_text(row, ("job_url_direct", "job_url")),
         company_url=_first_text(row, ("company_url", "company_url_direct")),
         description=_text(row.get("description")),
+        location=_text(row.get("location")),
+        date_posted=_date_text(row.get("date_posted")),
+        is_remote=_bool_or_none(row.get("is_remote")),
     )
 
 
