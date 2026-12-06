@@ -72,7 +72,7 @@ def _make_handler(
                 millis = from_tsid(record.id)
                 fetched_at = (
                     datetime.datetime.fromtimestamp(
-                        millis / 1000, tz=datetime.timezone.utc
+                        millis / 1000, tz=datetime.UTC
                     )
                     .isoformat()
                     .replace("+00:00", "Z")
