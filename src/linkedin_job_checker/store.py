@@ -43,6 +43,9 @@ class JobRecord:
     job_url: str
     decision: SuitabilityState
     decision_reason: str | None
+    location: str
+    date_posted: str
+    is_remote: bool | None
 
 
 class Store(Protocol):
@@ -131,6 +134,9 @@ class Store(Protocol):
         *,
         title: str = "",
         job_url: str = "",
+        location: str = "",
+        date_posted: str = "",
+        is_remote: bool | None = None,
     ) -> None:
         """Record ``board``/``board_job_id`` as seen (idempotent).
 

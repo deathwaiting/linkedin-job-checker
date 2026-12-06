@@ -343,3 +343,79 @@ def test_restagger_due_spreads_past_due_searches(tmp_path):
     store.restagger_due(1_000.0)
     assert store.get_next_poll_due(1_000.0) == []
     assert sid in store.get_next_poll_due(1_000.0 + 600.0)
+
+
+def test_jobs_table_stores_location_date_and_remote(tmp_path):
+    store = SqliteStore(str(tmp_path / "t.db"))
+    cid = store.upsert_criteria("go roles")
+    sid = store.add_search(cid, SearchParameters(["linkedin"], "go", "Cairo"))
+    store.mark_seen(
+        sid, "linkedin", "j-1",
+        title="Backend", job_url="https://ex/1",
+        location="Cairo, Egypt", date_posted="2026-12-01", is_remote=True,
+    )
+    row = store.list_jobs(10, 0)[0]
+    assert row.location == "Cairo, Egypt"
+    assert row.date_posted == "2026-12-01"
+    assert row.is_remote is True
+
+
+def test_jobs_table_defaults_new_fields_when_absent(tmp_path):
+    store = SqliteStore(str(tmp_path / "t.db"))
+    cid = store.upsert_criteria("go roles")
+    sid = store.add_search(cid, SearchParameters(["linkedin"], "go", "Cairo"))
+    store.mark_seen(sid, "linkedin", "j-1")
+    row = store.list_jobs(10, 0)[0]
+    assert row.location == ""
+    assert row.date_posted == ""
+    assert row.is_remote is None
+
+
+def test_jobs_table_migrates_new_columns(tmp_path):
+    db = str(tmp_path / "old.db")
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        """
+        CREATE TABLE criteria (
+            id TEXT PRIMARY KEY, text TEXT NOT NULL, created_at REAL NOT NULL
+        );
+        CREATE TABLE searches (
+            id TEXT PRIMARY KEY,
+            criteria_id TEXT NOT NULL REFERENCES criteria (id),
+            params_json TEXT NOT NULL,
+            keywords_json TEXT NOT NULL DEFAULT '{}',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            next_poll_at REAL NOT NULL DEFAULT 0.0,
+            polled_once INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE jobs (
+            id INTEGER NOT NULL,
+            search_id TEXT NOT NULL REFERENCES searches (id),
+            board TEXT NOT NULL,
+            board_job_id TEXT NOT NULL,
+            suitability TEXT NOT NULL DEFAULT 'UNKNOWN',
+            title TEXT NOT NULL DEFAULT '',
+            job_url TEXT NOT NULL DEFAULT '',
+            decision_reason TEXT,
+            PRIMARY KEY (search_id, board, board_job_id)
+        );
+        """
+    )
+    conn.execute("INSERT INTO criteria (id, text, created_at) VALUES ('c1', 'go', 0)")
+    conn.execute(
+        "INSERT INTO searches (id, criteria_id, params_json) VALUES ('s1', 'c1', ?)",
+        (json.dumps(asdict(SearchParameters(["linkedin"], "go", "Cairo"))),),
+    )
+    conn.execute(
+        "INSERT INTO jobs (id, search_id, board, board_job_id, title, job_url)"
+        " VALUES (1, 's1', 'linkedin', 'j-1', 'Backend', 'https://ex/1')"
+    )
+    conn.commit()
+    conn.close()
+
+    store = SqliteStore(db)
+    row = store.list_jobs(10, 0)[0]
+    assert row.title == "Backend"
+    assert row.location == ""
+    assert row.date_posted == ""
+    assert row.is_remote is None

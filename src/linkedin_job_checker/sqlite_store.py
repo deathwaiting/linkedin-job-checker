@@ -52,6 +52,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     title TEXT NOT NULL DEFAULT '',
     job_url TEXT NOT NULL DEFAULT '',
     decision_reason TEXT,
+    location TEXT NOT NULL DEFAULT '',
+    date_posted TEXT NOT NULL DEFAULT '',
+    is_remote INTEGER,
     PRIMARY KEY (search_id, board, board_job_id)
 );
 """
@@ -86,6 +89,7 @@ class SqliteStore(Store):
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.executescript(_SCHEMA)
         self._migrate_polled_once()
+        self._migrate_job_fields()
 
     def _migrate_polled_once(self) -> None:
         """Add the ``polled_once`` column to pre-existing databases.
@@ -104,6 +108,27 @@ class SqliteStore(Store):
                     "ALTER TABLE searches"
                     " ADD COLUMN polled_once INTEGER NOT NULL DEFAULT 0"
                 )
+
+    def _migrate_job_fields(self) -> None:
+        """Add the location/date_posted/is_remote columns to older databases.
+
+        ``CREATE TABLE IF NOT EXISTS`` never touches an existing ``jobs``
+        table, so a database written before these columns existed needs an
+        explicit ``ALTER TABLE`` for each missing one.
+        """
+        columns = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(jobs)")
+        }
+        additions = [
+            ("location", "TEXT NOT NULL DEFAULT ''"),
+            ("date_posted", "TEXT NOT NULL DEFAULT ''"),
+            ("is_remote", "INTEGER"),
+        ]
+        with self._conn:
+            for name, ddl in additions:
+                if name not in columns:
+                    self._conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {ddl}")
 
     def register_user(self, chat_id: int) -> bool:
         """Register the first chat id; later, different ids are rejected."""
@@ -252,18 +277,33 @@ class SqliteStore(Store):
         *,
         title: str = "",
         job_url: str = "",
+        location: str = "",
+        date_posted: str = "",
+        is_remote: bool | None = None,
     ) -> None:
         """Insert the dedup key, keeping any existing row (and its suitability).
 
-        ``title``/``job_url`` are stored only on insert, so re-marking an
-        already-seen posting never clobbers a judged decision's data.
+        ``title``/``job_url``/``location``/``date_posted``/``is_remote`` are
+        stored only on insert, so re-marking an already-seen posting never
+        clobbers a judged decision's data.
         """
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT OR IGNORE INTO jobs"
-                " (id, search_id, board, board_job_id, title, job_url)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (new_tsid(), search_id, board, board_job_id, title, job_url),
+                " (id, search_id, board, board_job_id, title, job_url,"
+                " location, date_posted, is_remote)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    new_tsid(),
+                    search_id,
+                    board,
+                    board_job_id,
+                    title,
+                    job_url,
+                    location,
+                    date_posted,
+                    None if is_remote is None else int(is_remote),
+                ),
             )
 
     def set_suitability(
@@ -291,7 +331,8 @@ class SqliteStore(Store):
         with self._lock:
             rows = self._conn.execute(
                 "SELECT id, board, board_job_id, title, job_url, suitability,"
-                " decision_reason FROM jobs ORDER BY id DESC LIMIT ? OFFSET ?",
+                " decision_reason, location, date_posted, is_remote"
+                " FROM jobs ORDER BY id DESC LIMIT ? OFFSET ?",
                 (limit, offset),
             ).fetchall()
         return [
@@ -305,6 +346,11 @@ class SqliteStore(Store):
                 decision_reason=(
                     None if row["decision_reason"] is None
                     else str(row["decision_reason"])
+                ),
+                location=str(row["location"]),
+                date_posted=str(row["date_posted"]),
+                is_remote=(
+                    None if row["is_remote"] is None else bool(row["is_remote"])
                 ),
             )
             for row in rows
