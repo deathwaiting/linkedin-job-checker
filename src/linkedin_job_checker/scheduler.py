@@ -114,15 +114,24 @@ async def poll_one(
             it is contained per posting above.
     """
     postings = await scraper(_search(store, search_id).params)
+    logger.info("jobspy returned %d postings for search %s", len(postings), search_id)
     if not store.has_polled(search_id):
         # First poll: seed silently — but only once the board actually
         # answered with postings.
         if not postings:
             return
         for posting in postings:
-            store.mark_seen(search_id, posting.board, posting.board_job_id)
+            store.mark_seen(
+                search_id,
+                posting.board,
+                posting.board_job_id,
+                title=posting.title,
+                job_url=posting.job_url,
+            )
         store.mark_polled(search_id)
         return
+    accepted = 0
+    rejected = 0
     for posting in postings:
         if store.is_seen(search_id, posting.board, posting.board_job_id):
             continue
@@ -130,16 +139,40 @@ async def poll_one(
             # Judged or notified under another (overlapping) search: skip
             # it here, but still mark it seen for this search so later
             # polls skip it without re-checking every other search.
-            store.mark_seen(search_id, posting.board, posting.board_job_id)
+            store.mark_seen(
+                search_id,
+                posting.board,
+                posting.board_job_id,
+                title=posting.title,
+                job_url=posting.job_url,
+            )
             continue
         try:
-            suitable, _reason = await llm.judge(_judge_text(posting), criteria_text)
+            suitable, reason = await llm.judge(_judge_text(posting), criteria_text)
             state: SuitabilityState = "SUITABLE" if suitable else "NOT_SUITABLE"
             # Seen only after a successful judge; the send stays
             # at-most-once (a crash between set_suitability and send
             # loses one message).
-            store.mark_seen(search_id, posting.board, posting.board_job_id)
-            store.set_suitability(search_id, posting.board_job_id, state)
+            store.mark_seen(
+                search_id,
+                posting.board,
+                posting.board_job_id,
+                title=posting.title,
+                job_url=posting.job_url,
+            )
+            store.set_suitability(search_id, posting.board_job_id, state, reason)
+            if suitable:
+                accepted += 1
+            else:
+                rejected += 1
+            logger.debug(
+                "%s job %s (search %s): %s — %s",
+                posting.board,
+                posting.board_job_id,
+                search_id,
+                state,
+                reason,
+            )
         except Exception as exc:
             # One posting's deterministic judge failure (bad JSON) must
             # not abort the batch: the posting stays unseen and is
@@ -155,6 +188,9 @@ async def poll_one(
             continue
         if suitable:
             await bot.send(format_notification(posting))
+    logger.info(
+        "search %s: accepted %d, rejected %d", search_id, accepted, rejected
+    )
 
 
 def _jitter_seconds(config: Config) -> float:

@@ -622,3 +622,43 @@ def test_bot_send_error_does_not_kill_the_loop():
     assert store.is_seen(search_id, "linkedin", "j-1") is True
     assert store.get_next_poll_due(1_000.0) == []
     assert search_id in store.get_next_poll_due(1_000.0 + 20 * 60)
+
+
+def test_poll_one_persists_judge_reason(caplog):
+    store = SqliteStore(":memory:")
+    search_id = _seed_search(store)
+    store.mark_polled(search_id)
+    scraper = StubScraper([_posting()])
+    llm = StubJudge((False, "wrong stack"))
+    notifier = StubNotifier()
+    with caplog.at_level("INFO"):
+        asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+    row = store.list_jobs(10, 0)[0]
+    assert row.decision_reason == "wrong stack"
+    assert row.decision == "NOT_SUITABLE"
+
+
+def test_poll_one_logs_scrape_and_verdict_counts(caplog):
+    store = SqliteStore(":memory:")
+    search_id = _seed_search(store)
+    store.mark_polled(search_id)
+    scraper = StubScraper([_posting("j-1"), _posting("j-2")])
+    llm = StubJudge((True, "matches"), (False, "no"))
+    notifier = StubNotifier()
+    with caplog.at_level("INFO"):
+        asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+    assert "returned 2 postings" in caplog.text
+    assert "accepted 1, rejected 1" in caplog.text
+
+
+def test_seed_poll_stores_title_and_link():
+    store = SqliteStore(":memory:")
+    search_id = _seed_search(store)
+    scraper = StubScraper([_posting()])
+    asyncio.run(
+        poll_one(store, scraper, StubJudge(), StubNotifier(), search_id, CRITERIA)
+    )
+    row = store.list_jobs(10, 0)[0]
+    assert row.title == "Backend Engineer"
+    assert row.job_url == "https://jobs.example/1"
+    assert row.decision == "UNKNOWN"
