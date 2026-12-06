@@ -33,7 +33,7 @@ class SearchParameters:
     job_type: str | None = None
     is_remote: bool = False
     results_wanted: int = 15
-    hours_old: int | None = None
+    hours_old: int | None = 72
 
 
 def _dedup_key(p: SearchParameters) -> tuple[object, ...]:

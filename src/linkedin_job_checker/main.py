@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -36,9 +37,18 @@ def configure_logging() -> None:
     silently dropped every ``info``/``debug`` record — leaving the
     container with no visible output. Configuring the root logger once at
     startup routes all levels to stdout, which Docker captures.
+
+    The level comes from the ``LOG_LEVEL`` environment variable (a stdlib
+    level name such as ``DEBUG``/``INFO``/``WARNING``/``ERROR``, matched
+    case-insensitively), defaulting to ``INFO``. An unrecognised value
+    silently falls back to ``INFO`` rather than crashing startup.
     """
+    level_name = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
+    level = getattr(logging, level_name, logging.INFO)
+    if not isinstance(level, int):
+        level = logging.INFO
     logging.basicConfig(
-        level=logging.INFO,
+        level=level,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 

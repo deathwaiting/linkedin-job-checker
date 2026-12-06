@@ -158,7 +158,9 @@ async def poll_one(
             state: SuitabilityState = "SUITABLE" if suitable else "NOT_SUITABLE"
             # Seen only after a successful judge; the send stays
             # at-most-once (a crash between set_suitability and send
-            # loses one message).
+            # loses one message). ``set_suitability`` below persists both
+            # the verdict and the judge's reason (``decision_reason``), so
+            # the audit API can show the decision and its explanation.
             store.mark_seen(
                 search_id,
                 posting.board,
