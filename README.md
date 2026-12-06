@@ -85,13 +85,18 @@ X-API-Key: <API_PASSWORD>
 - **Auth** — the `X-API-Key` header must match `API_PASSWORD`, compared in
   constant time. A missing or wrong key returns `401`.
 - **Response** — `{ "jobs": [ { "id", "title", "link", "decision",
-  "decision_reason" } ], "total": N }`, sorted by `id` descending
+  "decision_reason", "fetched_at", "location", "date_posted",
+  "is_remote" } ], "total": N }`, sorted by `id` descending
   (newest first). `decision` is `SUITABLE`, `NOT_SUITABLE`, or `UNKNOWN`
-  (a posting that was scraped but never judged).
+  (a posting that was scraped but never judged). `fetched_at` is the
+  scrape/fetch time (ISO-8601 UTC, derived from the TSID `id`); `location`
+  is the posting's location; `date_posted` is the posting date
+  (`YYYY-MM-DD`); `is_remote` is `true`/`false`/`null`.
 - **Pagination** — `limit` is clamped to `[1, 200]` (default `50`); `offset`
   defaults to `0`.
 - **`N/A` data** — postings recorded before this feature have no title,
-  link, or reason; those fields serialize as `null` (render them as `N/A`).
+  link, reason, location, posting date, or remote flag; those fields
+  serialize as `null` (render them as `N/A`).
 
 ## Resumes
 
