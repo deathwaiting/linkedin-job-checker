@@ -344,7 +344,7 @@ def test_failing_first_scrape_does_not_count_as_seeded():
 
 
 def test_run_polls_jitters_and_notifies():
-    store = SqliteStore(":memory:")
+    store = SqliteStore(":memory:", now_fn=lambda: 0.0)
     search_id = _seed_search(store)
     store.mark_polled(search_id)  # the seeding poll already happened
     scraper = StubScraper([_posting()])
@@ -375,7 +375,7 @@ def test_run_polls_jitters_and_notifies():
 
 
 def test_rate_limited_search_backs_off_exponentially_without_notify():
-    store = SqliteStore(":memory:")
+    store = SqliteStore(":memory:", now_fn=lambda: 0.0)
     search_id = _seed_search(store)
     scraper = StubScraper(
         ScrapeRateLimited("429 too many requests"),
@@ -424,7 +424,7 @@ def test_failing_search_is_not_hot_retried(caplog):
     # OpenRouter outage — used to leave the search due, re-scraping it
     # every idle cycle forever. It must be backed off exponentially,
     # like a rate limit.
-    store = SqliteStore(":memory:")
+    store = SqliteStore(":memory:", now_fn=lambda: 0.0)
     search_id = _seed_search(store)
     store.mark_polled(search_id)
     scraper = StubScraper(ValueError("jobspy exploded"), ValueError("jobspy exploded"))
@@ -463,7 +463,7 @@ def test_failing_search_is_not_hot_retried(caplog):
 def test_run_paces_scrapes_within_a_burst():
     # A burst of due searches must not hit the boards back-to-back: every
     # scrape is followed by a small random pause (1–3 seconds).
-    store = SqliteStore(":memory:")
+    store = SqliteStore(":memory:", now_fn=lambda: 0.0)
     criteria_id = store.upsert_criteria(CRITERIA)
     a_id = store.add_search(criteria_id, SearchParameters(["linkedin"], "go", "Cairo"))
     b_id = store.add_search(
@@ -498,7 +498,7 @@ def test_run_paces_scrapes_within_a_burst():
 
 
 def test_llm_error_for_one_search_does_not_kill_the_loop(caplog):
-    store = SqliteStore(":memory:")
+    store = SqliteStore(":memory:", now_fn=lambda: 0.0)
     go_id = _seed_search(store)  # criteria "go roles in Egypt"
     java_criteria_id = store.upsert_criteria("java roles")
     java_id = store.add_search(
@@ -591,7 +591,7 @@ def test_keyword_edit_drives_next_scrape_without_renotifying():
 
 
 def test_bot_send_error_does_not_kill_the_loop():
-    store = SqliteStore(":memory:")
+    store = SqliteStore(":memory:", now_fn=lambda: 0.0)
     search_id = _seed_search(store)
     store.mark_polled(search_id)
     scraper = StubScraper([_posting()])

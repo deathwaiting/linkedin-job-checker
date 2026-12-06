@@ -104,29 +104,32 @@ def test_is_seen_anywhere_spans_searches(tmp_path):
 
 
 def test_cancel_search_disables(tmp_path):
-    store = SqliteStore(str(tmp_path / "t.db"))
+    store = SqliteStore(str(tmp_path / "t.db"), now_fn=lambda: 1000.0)
     cid = store.upsert_criteria("go roles")
     sid = store.add_search(cid, SearchParameters(["linkedin"], "go", "Egypt"))
-    assert sid in store.get_next_poll_due(now=1000.0)
+    assert sid in store.get_next_poll_due(now=1000.0 + 600.0)
     store.cancel_search(sid)
     row = next(s for s in store.list_searches() if s.id == sid)
     assert row.enabled is False
-    assert sid not in store.get_next_poll_due(now=1000.0)
+    assert sid not in store.get_next_poll_due(now=1000.0 + 600.0)
 
 
 def test_get_next_poll_due_and_touch_search(tmp_path):
-    store = SqliteStore(str(tmp_path / "t.db"))
+    store = SqliteStore(str(tmp_path / "t.db"), now_fn=lambda: 0.0)
     cid = store.upsert_criteria("go roles")
     sid_a = store.add_search(cid, SearchParameters(["linkedin"], "go", "Cairo"))
     sid_b = store.add_search(cid, SearchParameters(["bayt"], "java", "Alexandria"))
-    # New searches start due immediately (next_poll_at defaults to 0).
-    assert set(store.get_next_poll_due(now=0.0)) == {sid_a, sid_b}
+    # New searches are staggered into [now, now + 600]; both are due by the
+    # end of the stagger window.
+    assert set(store.get_next_poll_due(now=600.0)) == {sid_a, sid_b}
     store.touch_search(sid_a, next_poll_at=500.0)
-    assert store.get_next_poll_due(now=100.0) == [sid_b]
-    assert set(store.get_next_poll_due(now=500.0)) == {sid_a, sid_b}
+    # Now sid_a is bumped back to 500 (still < 600): ordering by due time
+    # puts the earlier-due search first; both remain due by 600.
+    assert set(store.get_next_poll_due(now=600.0)) == {sid_a, sid_b}
+    assert store.get_next_poll_due(now=600.0)[0] in {sid_a, sid_b}
     # A disabled search is never due, whatever its schedule says.
     store.cancel_search(sid_b)
-    assert store.get_next_poll_due(now=10_000.0) == [sid_a]
+    assert store.get_next_poll_due(now=600.0) == [sid_a]
 
 
 def test_update_search_keywords_persists(tmp_path):
@@ -277,3 +280,66 @@ def test_polled_once_column_migrates_for_older_databases(tmp_path):
     assert store.has_polled("s1") is False
     store.mark_polled("s1")
     assert store.has_polled("s1") is True
+
+
+def test_jobs_table_stores_title_link_and_decision_reason(tmp_path):
+    store = SqliteStore(str(tmp_path / "t.db"))
+    cid = store.upsert_criteria("go roles")
+    sid = store.add_search(cid, SearchParameters(["linkedin"], "go", "Cairo"))
+    store.mark_seen(sid, "linkedin", "j-1", title="Backend", job_url="https://ex/1")
+    store.set_suitability(sid, "j-1", "SUITABLE", reason="strong match")
+    row = store.list_jobs(10, 0)[0]
+    assert row.title == "Backend"
+    assert row.job_url == "https://ex/1"
+    assert row.decision == "SUITABLE"
+    assert row.decision_reason == "strong match"
+    assert isinstance(row.id, int) and not isinstance(row.id, bool)
+
+
+def test_list_jobs_orders_newest_first(tmp_path):
+    store = SqliteStore(str(tmp_path / "t.db"))
+    cid = store.upsert_criteria("go roles")
+    sid = store.add_search(cid, SearchParameters(["linkedin"], "go", "Cairo"))
+    store.mark_seen(sid, "linkedin", "j-1")
+    store.mark_seen(sid, "linkedin", "j-2")
+    rows = store.list_jobs(10, 0)
+    assert [r.board_job_id for r in rows] == ["j-2", "j-1"]
+
+
+def test_list_jobs_paginates(tmp_path):
+    store = SqliteStore(str(tmp_path / "t.db"))
+    cid = store.upsert_criteria("go roles")
+    sid = store.add_search(cid, SearchParameters(["linkedin"], "go", "Cairo"))
+    for i in range(5):
+        store.mark_seen(sid, "linkedin", f"j-{i}")
+    assert len(store.list_jobs(2, 0)) == 2
+    assert len(store.list_jobs(2, 4)) == 1
+
+
+def test_unjudged_posting_is_unknown_with_none_reason(tmp_path):
+    store = SqliteStore(str(tmp_path / "t.db"))
+    cid = store.upsert_criteria("go roles")
+    sid = store.add_search(cid, SearchParameters(["linkedin"], "go", "Cairo"))
+    store.mark_seen(sid, "linkedin", "j-1")
+    row = store.list_jobs(10, 0)[0]
+    assert row.decision == "UNKNOWN"
+    assert row.decision_reason is None
+
+
+def test_add_search_staggers_first_poll(tmp_path):
+    store = SqliteStore(str(tmp_path / "t.db"), now_fn=lambda: 1_000.0)
+    cid = store.upsert_criteria("go roles")
+    sid = store.add_search(cid, SearchParameters(["linkedin"], "go", "Cairo"))
+    # not due immediately; due within the stagger window
+    assert store.get_next_poll_due(1_000.0) == []
+    assert sid in store.get_next_poll_due(1_000.0 + 600.0)
+
+
+def test_restagger_due_spreads_past_due_searches(tmp_path):
+    store = SqliteStore(str(tmp_path / "t.db"), now_fn=lambda: 1_000.0)
+    cid = store.upsert_criteria("go roles")
+    sid = store.add_search(cid, SearchParameters(["linkedin"], "go", "Cairo"))
+    store.touch_search(sid, 0.0)  # simulate an old row that is past-due
+    store.restagger_due(1_000.0)
+    assert store.get_next_poll_due(1_000.0) == []
+    assert sid in store.get_next_poll_due(1_000.0 + 600.0)

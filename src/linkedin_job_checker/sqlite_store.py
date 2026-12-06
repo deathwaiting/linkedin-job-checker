@@ -12,15 +12,18 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict
 from typing import Any
 
 from linkedin_job_checker.parameters import SearchParameters
-from linkedin_job_checker.store import Search, Store, SuitabilityState
+from linkedin_job_checker.store import JobRecord, Search, Store, SuitabilityState
+from linkedin_job_checker.tsid import new_tsid
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -41,10 +44,14 @@ CREATE TABLE IF NOT EXISTS searches (
     polled_once INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER NOT NULL,
     search_id TEXT NOT NULL REFERENCES searches (id),
     board TEXT NOT NULL,
     board_job_id TEXT NOT NULL,
     suitability TEXT NOT NULL DEFAULT 'UNKNOWN',
+    title TEXT NOT NULL DEFAULT '',
+    job_url TEXT NOT NULL DEFAULT '',
+    decision_reason TEXT,
     PRIMARY KEY (search_id, board, board_job_id)
 );
 """
@@ -53,16 +60,26 @@ CREATE TABLE IF NOT EXISTS jobs (
 class SqliteStore(Store):
     """Store implementation over a single SQLite database file."""
 
-    def __init__(self, db_path: str) -> None:
+    def __init__(
+        self,
+        db_path: str,
+        *,
+        stagger_seconds: int = 600,
+        now_fn: Callable[[], float] = time.time,
+    ) -> None:
         """Open or create the database at ``db_path`` and ensure the schema.
 
         Parent directories are created as needed (``":memory:"`` is passed
         through untouched). Databases written by older schema versions are
-        migrated in place (see :meth:`_migrate_polled_once`).
+        migrated in place (see :meth:`_migrate_polled_once`). ``stagger_seconds``
+        and ``now_fn`` scope the first-poll stagger so tests can freeze time;
+        ``now_fn`` returns epoch seconds.
         """
         parent = os.path.dirname(db_path)
         if parent and db_path != ":memory:":
             os.makedirs(parent, exist_ok=True)
+        self._stagger_seconds = stagger_seconds
+        self._now_fn = now_fn
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -138,12 +155,19 @@ class SqliteStore(Store):
         return str(row["text"])
 
     def add_search(self, criteria_id: str, params: SearchParameters) -> str:
-        """Append a search row: enabled, empty keywords, due immediately."""
+        """Append a search row, staggered by a random ``[0, stagger]`` delay.
+
+        The stagger spreads a batch of new searches out so their first polls
+        do not hit the boards back-to-back (the likely trigger for LinkedIn
+        rate limits).
+        """
         search_id = uuid.uuid4().hex
+        first_poll_at = self._now_fn() + random.uniform(0, self._stagger_seconds)
         with self._lock, self._conn:
             self._conn.execute(
-                "INSERT INTO searches (id, criteria_id, params_json) VALUES (?, ?, ?)",
-                (search_id, criteria_id, json.dumps(asdict(params))),
+                "INSERT INTO searches (id, criteria_id, params_json, next_poll_at)"
+                " VALUES (?, ?, ?, ?)",
+                (search_id, criteria_id, json.dumps(asdict(params)), first_poll_at),
             )
         return search_id
 
@@ -220,19 +244,36 @@ class SqliteStore(Store):
             ).fetchone()
         return row is not None
 
-    def mark_seen(self, search_id: str, board: str, board_job_id: str) -> None:
-        """Insert the dedup key, keeping any existing row (and its suitability)."""
+    def mark_seen(
+        self,
+        search_id: str,
+        board: str,
+        board_job_id: str,
+        *,
+        title: str = "",
+        job_url: str = "",
+    ) -> None:
+        """Insert the dedup key, keeping any existing row (and its suitability).
+
+        ``title``/``job_url`` are stored only on insert, so re-marking an
+        already-seen posting never clobbers a judged decision's data.
+        """
         with self._lock, self._conn:
             self._conn.execute(
-                "INSERT OR IGNORE INTO jobs (search_id, board, board_job_id)"
-                " VALUES (?, ?, ?)",
-                (search_id, board, board_job_id),
+                "INSERT OR IGNORE INTO jobs"
+                " (id, search_id, board, board_job_id, title, job_url)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (new_tsid(), search_id, board, board_job_id, title, job_url),
             )
 
     def set_suitability(
-        self, search_id: str, board_job_id: str, state: SuitabilityState
+        self,
+        search_id: str,
+        board_job_id: str,
+        state: SuitabilityState,
+        reason: str | None = None,
     ) -> None:
-        """Set ``state`` on every seen ``board_job_id`` row in the search.
+        """Set ``state`` (and ``reason``) on every seen ``board_job_id`` row.
 
         ``set_suitability`` takes no board: one job id may surface on several
         boards within a search, and all of them are judged together. Jobs
@@ -240,10 +281,54 @@ class SqliteStore(Store):
         """
         with self._lock, self._conn:
             self._conn.execute(
-                "UPDATE jobs SET suitability = ?"
+                "UPDATE jobs SET suitability = ?, decision_reason = ?"
                 " WHERE search_id = ? AND board_job_id = ?",
-                (state, search_id, board_job_id),
+                (state, reason, search_id, board_job_id),
             )
+
+    def list_jobs(self, limit: int, offset: int) -> list[JobRecord]:
+        """Return job rows ordered by TSID ``id`` descending, paginated."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, board, board_job_id, title, job_url, suitability,"
+                " decision_reason FROM jobs ORDER BY id DESC LIMIT ? OFFSET ?",
+                (limit, offset),
+            ).fetchall()
+        return [
+            JobRecord(
+                id=int(row["id"]),
+                board=str(row["board"]),
+                board_job_id=str(row["board_job_id"]),
+                title=str(row["title"]),
+                job_url=str(row["job_url"]),
+                decision=row["suitability"],
+                decision_reason=(
+                    None if row["decision_reason"] is None
+                    else str(row["decision_reason"])
+                ),
+            )
+            for row in rows
+        ]
+
+    def restagger_due(self, now: float) -> None:
+        """Re-jitter enabled, past-due searches by a fresh stagger delay.
+
+        The first poll of a batch of searches (created against an older
+        schema where ``next_poll_at`` defaulted to 0, or left due across a
+        restart) would otherwise all fire at once; re-spreading them avoids
+        a startup scrape burst.
+        """
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                "SELECT id FROM searches WHERE enabled = 1 AND next_poll_at <= ?",
+                (now,),
+            ).fetchall()
+            for row in rows:
+                next_at = now + random.uniform(0, self._stagger_seconds)
+                self._conn.execute(
+                    "UPDATE searches SET next_poll_at = ? WHERE id = ?",
+                    (next_at, row["id"]),
+                )
 
     def get_next_poll_due(self, now: float) -> list[str]:
         """Return ids of enabled searches with ``next_poll_at <= now``."""

@@ -27,6 +27,24 @@ class Search:
     enabled: bool
 
 
+@dataclass
+class JobRecord:
+    """One job row for the audit API, ordered by ``id`` descending.
+
+    ``id`` is the TSID integer (see :mod:`linkedin_job_checker.tsid`); the
+    API layer converts it to its string form. ``decision_reason`` is the
+    judge's reason, or ``None`` for an unjudged posting.
+    """
+
+    id: int
+    board: str
+    board_job_id: str
+    title: str
+    job_url: str
+    decision: SuitabilityState
+    decision_reason: str | None
+
+
 class Store(Protocol):
     """Persistence surface for users, criteria, searches, and job state."""
 
@@ -105,14 +123,42 @@ class Store(Protocol):
         """
         ...
 
-    def mark_seen(self, search_id: str, board: str, board_job_id: str) -> None:
-        """Record ``board``/``board_job_id`` as seen (idempotent)."""
+    def mark_seen(
+        self,
+        search_id: str,
+        board: str,
+        board_job_id: str,
+        *,
+        title: str = "",
+        job_url: str = "",
+    ) -> None:
+        """Record ``board``/``board_job_id`` as seen (idempotent).
+
+        ``title``/``job_url`` populate the row for the audit API; they are
+        stored only when the row is new, so a later ``mark_seen`` never
+        clobbers a judged posting's data.
+        """
         ...
 
     def set_suitability(
-        self, search_id: str, board_job_id: str, state: SuitabilityState
+        self,
+        search_id: str,
+        board_job_id: str,
+        state: SuitabilityState,
+        reason: str | None = None,
     ) -> None:
-        """Set the suitability of every seen ``board_job_id`` in the search."""
+        """Set the suitability of every seen ``board_job_id`` in the search.
+
+        ``reason`` is the judge's explanation, stored alongside the verdict.
+        """
+        ...
+
+    def list_jobs(self, limit: int, offset: int) -> list[JobRecord]:
+        """Return job rows ordered by TSID ``id`` descending, paginated."""
+        ...
+
+    def restagger_due(self, now: float) -> None:
+        """Re-jitter past-due enabled searches with a fresh stagger delay."""
         ...
 
     def get_next_poll_due(self, now: float) -> list[str]:
