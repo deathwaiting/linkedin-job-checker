@@ -9,9 +9,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+import time
+from collections.abc import Callable
+from http.server import ThreadingHTTPServer
 
 from aiogram import Bot
 
+from linkedin_job_checker.api import build_api
 from linkedin_job_checker.bot import build_bot
 from linkedin_job_checker.config import Config, load_config
 from linkedin_job_checker.llm import LLMClient
@@ -51,8 +56,36 @@ class TelegramNotifier:
             logger.exception("failed to deliver notification to chat %s", chat_id)
 
 
+def start_audit_api(
+    store: Store,
+    config: Config,
+    *,
+    build_api_fn: Callable[[Store, str, int], ThreadingHTTPServer | None] = build_api,
+) -> ThreadingHTTPServer | None:
+    """Start the audit API in a daemon thread, or ``None`` when disabled.
+
+    When ``config.api_password`` is empty the surface is off and nothing is
+    started. Otherwise the server (from ``build_api_fn``) is run with
+    ``serve_forever`` in its own thread and returned so the caller can shut
+    it down on exit.
+    """
+    server = build_api_fn(store, config.api_password, config.api_port)
+    if server is None:
+        return None
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server
+
+
+def restagger_due(store: Store, now: float) -> None:
+    """Re-jitter enabled, past-due searches so startup does not burst."""
+    store.restagger_due(now)
+
+
 async def _amain(config: Config, store: SqliteStore) -> None:
     """Run the Telegram dispatcher and the poll loop concurrently."""
+    restagger_due(store, time.time())
+    api_server = start_audit_api(store, config)
     llm = LLMClient(config)
     bot, dispatcher = build_bot(config, store, llm)
     notifier = TelegramNotifier(bot, store)
@@ -62,6 +95,8 @@ async def _amain(config: Config, store: SqliteStore) -> None:
             run(config, store, scrape, llm, notifier),
         )
     finally:
+        if api_server is not None:
+            api_server.shutdown()
         await bot.session.close()
 
 
