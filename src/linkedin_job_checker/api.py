@@ -16,6 +16,7 @@ data.
 
 from __future__ import annotations
 
+import datetime
 import json
 import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,7 +24,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from linkedin_job_checker.store import Store
-from linkedin_job_checker.tsid import to_string
+from linkedin_job_checker.tsid import from_tsid, to_string
 
 #: Clamp bounds for the ``limit`` query parameter.
 _MIN_LIMIT = 1
@@ -66,12 +67,26 @@ def _make_handler(
             return limit, offset
 
         def _job_payload(self, record: Any) -> dict[str, Any]:
+            fetched_at = None
+            if record.id:
+                millis = from_tsid(record.id)
+                fetched_at = (
+                    datetime.datetime.fromtimestamp(
+                        millis / 1000, tz=datetime.timezone.utc
+                    )
+                    .isoformat()
+                    .replace("+00:00", "Z")
+                )
             return {
                 "id": to_string(record.id),
                 "title": record.title or None,
                 "link": record.job_url or None,
                 "decision": record.decision,
                 "decision_reason": record.decision_reason,
+                "fetched_at": fetched_at,
+                "location": record.location or None,
+                "date_posted": record.date_posted or None,
+                "is_remote": record.is_remote,
             }
 
         def do_GET(self) -> None:  # noqa: N802 (stdlib handler entry point)

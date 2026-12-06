@@ -79,3 +79,41 @@ def test_missing_data_serializes_null():
         assert job["decision_reason"] is None
     finally:
         server.shutdown()
+
+
+def test_jobs_include_fetched_at_location_date_and_remote():
+    store = SqliteStore(":memory:")
+    cid = store.upsert_criteria("go roles")
+    sid = store.add_search(cid, SearchParameters(["linkedin"], "go", "Cairo"))
+    store.mark_seen(
+        sid, "linkedin", "j-1",
+        title="Backend", job_url="https://ex/1",
+        location="Cairo, Egypt", date_posted="2026-12-01", is_remote=True,
+    )
+    store.set_suitability(sid, "j-1", "SUITABLE", reason="matches")
+    server = _start(store)
+    try:
+        _, body = _get(server, "/jobs")
+        job = body["jobs"][0]
+        assert job["fetched_at"].endswith("Z")
+        assert job["location"] == "Cairo, Egypt"
+        assert job["date_posted"] == "2026-12-01"
+        assert job["is_remote"] is True
+    finally:
+        server.shutdown()
+
+
+def test_jobs_serialize_missing_new_fields_as_null():
+    store = SqliteStore(":memory:")
+    cid = store.upsert_criteria("go roles")
+    sid = store.add_search(cid, SearchParameters(["linkedin"], "go", "Cairo"))
+    store.mark_seen(sid, "linkedin", "j-1")  # no location/date/remote
+    server = _start(store)
+    try:
+        _, body = _get(server, "/jobs")
+        job = body["jobs"][0]
+        assert job["location"] is None
+        assert job["date_posted"] is None
+        assert job["is_remote"] is None
+    finally:
+        server.shutdown()
