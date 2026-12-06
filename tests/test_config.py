@@ -53,3 +53,32 @@ def test_invalid_poll_range_raises_value_error(monkeypatch):
     monkeypatch.setenv("POLL_MAX_MINUTES", "30")
     with pytest.raises(ValueError, match="POLL_MIN_MINUTES"):
         load_config()
+
+
+def test_load_config_new_defaults(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    cfg = load_config()
+    assert cfg.api_password == ""
+    assert cfg.api_port == 8080
+    assert cfg.stagger_seconds == 600
+
+
+def test_load_config_reads_api_and_stagger(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.setenv("API_PASSWORD", "s3cret")
+    monkeypatch.setenv("API_PORT", "9000")
+    monkeypatch.setenv("STAGGER_SECONDS", "120")
+    cfg = load_config()
+    assert cfg.api_password == "s3cret"
+    assert cfg.api_port == 9000
+    assert cfg.stagger_seconds == 120
+
+
+def test_api_password_is_trimmed(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.setenv("API_PASSWORD", "  s3cret  ")
+    cfg = load_config()
+    assert cfg.api_password == "s3cret"
