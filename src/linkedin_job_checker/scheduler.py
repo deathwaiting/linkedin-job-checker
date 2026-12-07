@@ -165,29 +165,7 @@ async def poll_one(
     )
     inserted = 0
     for posting in postings:
-        if store.is_seen(search_id, posting.board, posting.board_job_id):
-            continue
         if store.is_seen_anywhere(posting.board, posting.board_job_id):
-            # Judged or notified under another (overlapping) search: skip
-            # it here, but still mark it seen for this search so later
-            # polls skip it without re-checking every other search.
-            store.mark_seen(
-                search_id,
-                posting.board,
-                posting.board_job_id,
-                title=posting.title,
-                company=posting.company,
-                company_url=posting.company_url,
-                job_url=posting.job_url,
-                description=posting.description,
-                location=posting.location,
-                date_posted=posting.date_posted,
-                is_remote=posting.is_remote,
-            )
-            # Already judged or notified under another (overlapping)
-            # search: record it for this search as already-handled so the
-            # judge loop never re-judges it here.
-            store.mark_judged(search_id, posting.board, posting.board_job_id, "UNKNOWN")
             continue
         # New posting: insert as PENDING for the judge stage.
         store.mark_seen(
@@ -203,6 +181,7 @@ async def poll_one(
             date_posted=posting.date_posted,
             is_remote=posting.is_remote,
         )
+        store.mark_judged(search_id, posting.board, posting.board_job_id, "PENDING")
         inserted += 1
     if inserted:
         logger.info("search %s: inserted %d new postings", search_id, inserted)
