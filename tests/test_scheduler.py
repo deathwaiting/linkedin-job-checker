@@ -387,12 +387,12 @@ def test_rate_limited_search_backs_off_exponentially_without_notify():
     # the second doubles it — so the search is due only past start+4601.
     assert store.get_next_poll_due(start + 3 * base) == []
     assert search_id in store.get_next_poll_due(start + 3 * base + base * 2 + 1)
-    # Two idle sleeps (one per cycle transition) plus one pacing sleep
-    # per scrape: two scrapes happened, both rate-limited.
+    # Two idle sleeps (one per cycle transition) and NO pacing sleeps:
+    # each cycle had a single due search, and pacing only sits between
+    # scrapes of the same cycle.
     assert sleeps.count(_IDLE_SLEEP_SECONDS) == 2
     paces = [s for s in sleeps if s != _IDLE_SLEEP_SECONDS]
-    assert len(paces) == 2
-    assert all(_PACE_MIN_SECONDS <= p <= _PACE_MAX_SECONDS for p in paces)
+    assert paces == []
 
 
 def test_failing_search_is_not_hot_retried(caplog):
@@ -435,8 +435,9 @@ def test_failing_search_is_not_hot_retried(caplog):
 
 
 def test_run_paces_scrapes_within_a_burst():
-    # A burst of due searches must not hit the boards back-to-back: every
-    # scrape is followed by a small random pause (1–3 seconds).
+    # A burst of due searches must not hit the boards back-to-back: the
+    # scrapes are separated by a random pause inside the paced window —
+    # and only *between* scrapes, never after the last one of a cycle.
     store = SqliteStore(":memory:", now_fn=lambda: 0.0)
     criteria_id = store.upsert_criteria(CRITERIA)
     store.add_search(criteria_id, SearchParameters(["linkedin"], "go", "Cairo"))
@@ -461,9 +462,10 @@ def test_run_paces_scrapes_within_a_burst():
     )
 
     assert len(scraper.calls) == 2  # both due searches scraped, in one cycle
-    # One pacing sleep per scrape, each inside the paced window.
-    assert len(sleeps) == 2
-    assert all(_PACE_MIN_SECONDS <= p <= _PACE_MAX_SECONDS for p in sleeps)
+    # Exactly one pacing sleep — between the two scrapes, not after the
+    # last one — and it sits inside the paced window.
+    assert len(sleeps) == 1
+    assert _PACE_MIN_SECONDS <= sleeps[0] <= _PACE_MAX_SECONDS
     assert _IDLE_SLEEP_SECONDS not in sleeps  # stopped before the idle sleep
 
 

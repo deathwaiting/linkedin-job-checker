@@ -45,8 +45,9 @@ from linkedin_job_checker.store import JobRecord, Search, Store, SuitabilityStat
 #: ``next_poll_at`` decides *what* is due, this only decides how often
 #: to look.
 _IDLE_SLEEP_SECONDS = 30.0
-#: Random pause between scrapes within one cycle (1–3 seconds), so a
-#: burst of due searches does not hammer the boards back-to-back.
+#: Random pause between consecutive scrapes within one cycle (30–60
+#: seconds), so a burst of due searches does not hammer the boards
+#: back-to-back. No pause follows a cycle's last scrape.
 _PACE_MIN_SECONDS = 30.0
 _PACE_MAX_SECONDS = 60.0
 #: Ceiling for the exponential rate-limit backoff (24 hours).
@@ -349,14 +350,17 @@ async def run(
     count resets on the next successful poll. Any other failure while
     polling one search is logged and backed off the same way — a single
     search can neither kill the loop nor get re-scraped every idle cycle.
-    Scrapes within one cycle are paced a random 1–3 seconds apart so a
-    burst of due searches never hits the boards back-to-back.
+    Consecutive scrapes within one cycle are paced a random
+    ``[_PACE_MIN_SECONDS, _PACE_MAX_SECONDS]`` apart so a burst of due
+    searches never hits the boards back-to-back; the pause sits only
+    *between* scrapes, never after the last one of a cycle.
     """
     failures: dict[str, int] = {}
     while True:
         now = now_fn()
         inserted_any = False
-        for search_id in store.get_next_poll_due(now):
+        due = store.get_next_poll_due(now)
+        for index, search_id in enumerate(due):
             try:
                 inserted = await poll_one(
                     store,
@@ -383,8 +387,10 @@ async def run(
             else:
                 failures.pop(search_id, None)
                 store.touch_search(search_id, now + _jitter_seconds(config))
-            # Pace the boards: never scrape back-to-back within one cycle.
-            await sleep_fn(_pace_seconds())
+            # Pace the boards: never scrape back-to-back within one cycle
+            # — but no pause after the cycle's last scrape either.
+            if index < len(due) - 1:
+                await sleep_fn(_pace_seconds())
         if inserted_any:
             judge_wake.set()
         if should_stop is not None and should_stop():
