@@ -128,27 +128,27 @@ def _poll(
     asyncio.run(notify_pending(store, notifier, [search_id]))
 
 
-def test_repoll_of_seeded_id_never_judges_or_notifies() -> None:
+def test_repoll_of_known_id_never_rejudges() -> None:
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
-    # Three polls, each re-surfacing the same posting.
+    # Three polls, each re-surfacing the same posting: the first judges
+    # and notifies it once, the repolls skip the already-seen id.
     scraper = RecordingScraper([_posting()], [_posting()], [_posting()])
-    llm = RecordingJudge()  # zero verdicts: any judge call fails the test
+    llm = RecordingJudge((True, "matches"))  # one verdict: a second judge fails
     notifier = RecordingNotifier()
 
-    _poll(store, scraper, llm, notifier, search_id)  # first poll seeds
+    _poll(store, scraper, llm, notifier, search_id)
     _poll(store, scraper, llm, notifier, search_id)  # repoll: seen already
     _poll(store, scraper, llm, notifier, search_id)  # repoll again: still seen
 
-    assert llm.calls == []
-    assert notifier.sent == []
+    assert len(llm.calls) == 1
+    assert len(notifier.sent) == 1
     assert store.is_seen(search_id, "linkedin", "j-1") is True
 
 
 def test_judged_posting_is_not_rejudged_or_renotified_on_repoll() -> None:
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
-    store.mark_polled(search_id)  # the seeding poll already happened
     # Poll 1 judges and notifies j-1; poll 2 re-surfaces the same id.
     scraper = RecordingScraper([_posting()], [_posting()])
     llm = RecordingJudge((True, "matches"))  # one verdict: a second judge fails
@@ -181,8 +181,6 @@ def test_overlapping_searches_notify_the_same_job_once() -> None:
     golang_id = store.add_search(
         criteria_id, SearchParameters(["linkedin"], "golang", "Cairo")
     )
-    store.mark_polled(go_id)  # both searches were seeded by earlier polls
-    store.mark_polled(golang_id)
     scraper = RecordingScraper([_posting("j-1")], [_posting("j-1")], [_posting("j-1")])
     llm = RecordingJudge((True, "matches"))  # exactly one verdict allowed
     notifier = RecordingNotifier()
@@ -207,28 +205,28 @@ def test_same_id_on_a_new_board_is_judged_again() -> None:
     """The composite key end-to-end: same job id, different board."""
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
-    # The seeding poll saw the job on linkedin only.
+    # The first poll saw the job on linkedin only.
     scraper = RecordingScraper(
         [_posting(board="linkedin")],
         [_posting(board="bayt")],
         [_posting(board="bayt")],
     )
-    llm = RecordingJudge((True, "matches"))  # exactly one verdict allowed
+    llm = RecordingJudge((True, "matches"), (True, "matches"))  # one per board
     notifier = RecordingNotifier()
 
-    _poll(store, scraper, llm, notifier, search_id)  # seeds linkedin j-1
+    _poll(store, scraper, llm, notifier, search_id)  # linkedin j-1: judged + notified
     assert store.is_seen(search_id, "linkedin", "j-1") is True
     assert store.is_seen(search_id, "bayt", "j-1") is False
 
     _poll(store, scraper, llm, notifier, search_id)  # bayt j-1: unseen, judged
-    assert len(llm.calls) == 1
-    assert len(notifier.sent) == 1
+    assert len(llm.calls) == 2
+    assert len(notifier.sent) == 2
     assert store.is_seen(search_id, "bayt", "j-1") is True
 
     # Repoll: the bayt key is now seen, so it is never judged again.
     _poll(store, scraper, llm, notifier, search_id)
-    assert len(llm.calls) == 1
-    assert len(notifier.sent) == 1
+    assert len(llm.calls) == 2
+    assert len(notifier.sent) == 2
 
 
 def test_overlap_path_persists_location_date_and_remote() -> None:
@@ -246,8 +244,6 @@ def test_overlap_path_persists_location_date_and_remote() -> None:
     golang_id = store.add_search(
         criteria_id, SearchParameters(["linkedin"], "golang", "Cairo")
     )
-    store.mark_polled(go_id)
-    store.mark_polled(golang_id)
 
     def posting() -> JobPosting:
         posted = (

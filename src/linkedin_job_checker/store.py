@@ -192,19 +192,6 @@ class Store(Protocol):
         """Reschedule ``search_id``'s next poll to ``next_poll_at``."""
         ...
 
-    def has_polled(self, search_id: str) -> bool:
-        """Whether ``search_id`` has completed a poll at least once.
-
-        Drives the "first poll seeds silently" rule: the very first poll
-        of a search only records what is on the board — no judging, no
-        notifications.
-        """
-        ...
-
-    def mark_polled(self, search_id: str) -> None:
-        """Record that ``search_id`` completed a poll (idempotent)."""
-        ...
-
     def pending_jobs(self, search_id: str) -> list[JobRecord]:
         """Return ``search_id``'s postings still awaiting judgement (``PENDING``)."""
         ...

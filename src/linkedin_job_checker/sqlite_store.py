@@ -449,21 +449,6 @@ class SqliteStore(Store):
                 (next_poll_at, search_id),
             )
 
-    def has_polled(self, search_id: str) -> bool:
-        """Whether the search completed a poll at least once."""
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT polled_once FROM searches WHERE id = ?", (search_id,)
-            ).fetchone()
-        return bool(row is not None and row["polled_once"])
-
-    def mark_polled(self, search_id: str) -> None:
-        """Record a completed poll; unknown ids are a silent no-op."""
-        with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE searches SET polled_once = 1 WHERE id = ?", (search_id,)
-            )
-
     def pending_jobs(self, search_id: str) -> list[JobRecord]:
         """Return ``search_id``'s postings still awaiting judgement."""
         with self._lock:

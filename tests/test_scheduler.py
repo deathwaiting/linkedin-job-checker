@@ -1,6 +1,6 @@
-"""Tests for the poll scheduler: seeding, judging, notifying, and backoff.
+"""Tests for the poll scheduler: scraping, judging, notifying, and backoff.
 
-The scheduler is now three stages — scrape (``poll_one`` / ``run``), judge
+The scheduler is three stages — scrape (``poll_one`` / ``run``), judge
 (``judge_pending`` / ``judge_loop``), and notify (``notify_pending`` /
 ``notify_loop``) — so each test drives the stages it cares about. Scrape-only
 tests call ``poll_one``; tests that pin judge/notify behaviour drive all three
@@ -169,7 +169,6 @@ def _poll(
 def test_new_posting_notifies_and_is_marked_seen():
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
-    store.mark_polled(search_id)  # an earlier poll already seeded the board
     scraper = StubScraper([_posting()])
     llm = StubJudge((True, "matches the criteria"))
     notifier = StubNotifier()
@@ -184,7 +183,6 @@ def test_new_posting_notifies_and_is_marked_seen():
 def test_unsuitable_posting_is_not_notified():
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
-    store.mark_polled(search_id)
     scraper = StubScraper([_posting()])
     llm = StubJudge((False, "wrong stack"))
     notifier = StubNotifier()
@@ -195,28 +193,28 @@ def test_unsuitable_posting_is_not_notified():
     assert store.is_seen(search_id, "linkedin", "j-1") is True
 
 
-def test_first_poll_seeds_silently():
+def test_first_poll_inserts_and_notifies():
+    # There is no silent-seed first poll anymore: a brand-new search's
+    # postings are handled exactly like any later poll's — inserted,
+    # judged, and (if suitable) notified once.
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
     scraper = StubScraper([_posting("j-1"), _posting("j-2")])
-    llm = StubJudge()  # no verdicts: any judge call fails the test
+    llm = StubJudge((True, "matches"), (True, "matches"))
     notifier = StubNotifier()
 
-    assert store.has_polled(search_id) is False
-    asyncio.run(poll_one(store, scraper, search_id))
-    # Even after the judge + notify stages run, nothing is judged or sent:
-    # the seed poll only marks the board seen.
-    asyncio.run(judge_pending(store, llm, [search_id]))
-    asyncio.run(notify_pending(store, notifier, [search_id]))
+    _poll(store, scraper, llm, notifier, search_id)
 
-    assert store.has_polled(search_id) is True
+    assert len(llm.calls) == 2
+    assert notifier.sent == [
+        format_notification(_posting("j-1")),
+        format_notification(_posting("j-2")),
+    ]
     assert store.is_seen(search_id, "linkedin", "j-1") is True
     assert store.is_seen(search_id, "linkedin", "j-2") is True
-    assert llm.calls == []
-    assert notifier.sent == []
 
 
-def test_first_poll_rate_limited_keeps_seeding_on_retry():
+def test_first_poll_rate_limited_inserts_nothing():
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
     scraper = StubScraper(ScrapeRateLimited("429 too many requests"))
@@ -226,9 +224,9 @@ def test_first_poll_rate_limited_keeps_seeding_on_retry():
     with pytest.raises(ScrapeRateLimited):
         asyncio.run(poll_one(store, scraper, search_id))
 
-    # The poll never completed, so the search still looks un-polled and
-    # the retry seeds silently instead of notifying the whole board.
-    assert store.has_polled(search_id) is False
+    # The poll never completed: nothing was recorded, so the retry judges
+    # and notifies normally rather than finding the board already seen.
+    assert store.pending_jobs(search_id) == []
     asyncio.run(judge_pending(store, llm, [search_id]))
     assert llm.calls == []
     assert notifier.sent == []
@@ -237,7 +235,6 @@ def test_first_poll_rate_limited_keeps_seeding_on_retry():
 def test_seen_posting_is_not_rejudged_or_renotified():
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
-    store.mark_polled(search_id)
     # j-1 was already seen and handled (marked judged with no verdict).
     store.mark_seen(search_id, "linkedin", "j-1")
     store.mark_judged(search_id, "linkedin", "j-1", "UNKNOWN")
@@ -254,7 +251,6 @@ def test_seen_posting_is_not_rejudged_or_renotified():
 def test_empty_description_falls_back_to_title_and_company():
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
-    store.mark_polled(search_id)
     scraper = StubScraper([_posting(description="")])
     llm = StubJudge((True, "matches"))
     notifier = StubNotifier()
@@ -274,7 +270,6 @@ def test_judge_failure_leaves_posting_pending(caplog):
     # is neither notified nor re-scraped as new.
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
-    store.mark_polled(search_id)  # an earlier poll seeded the board
     scraper = StubScraper([_posting()])
     llm = FlakyJudge(bad_description="Go backend role")  # raises for j-1
     notifier = StubNotifier()
@@ -304,7 +299,6 @@ def test_judge_failure_skips_posting_but_notifies_rest_of_batch(caplog):
     # the healthy one is judged and notified in the same pass.
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
-    store.mark_polled(search_id)
     bad = _posting("j-1", description="go role desc")
     good = _posting("j-2", description="java role desc")
     scraper = StubScraper([bad, good])
@@ -330,59 +324,9 @@ def test_judge_failure_skips_posting_but_notifies_rest_of_batch(caplog):
     assert notifier.sent == [format_notification(good), format_notification(bad)]
 
 
-def test_empty_first_poll_does_not_count_as_seeded():
-    # Regression (partial first poll): an empty first scrape must not mark
-    # the search seeded — otherwise the next, fuller poll would judge and
-    # notify the whole board instead of seeding silently.
-    store = SqliteStore(":memory:")
-    search_id = _seed_search(store)
-    scraper = StubScraper([], [_posting("j-1"), _posting("j-2")])
-    llm = StubJudge()
-    notifier = StubNotifier()
-
-    asyncio.run(poll_one(store, scraper, search_id))
-
-    assert store.has_polled(search_id) is False  # empty poll: not seeded
-
-    asyncio.run(poll_one(store, scraper, search_id))
-    asyncio.run(judge_pending(store, llm, [search_id]))
-    asyncio.run(notify_pending(store, notifier, [search_id]))
-
-    # The first non-empty poll seeds silently: no judge, no notify.
-    assert store.has_polled(search_id) is True
-    assert llm.calls == []
-    assert notifier.sent == []
-    assert store.is_seen(search_id, "linkedin", "j-1") is True
-    assert store.is_seen(search_id, "linkedin", "j-2") is True
-
-
-def test_failing_first_scrape_does_not_count_as_seeded():
-    # Same rule when the scrape fails outright: the poll never completed,
-    # so a later successful poll still seeds instead of notifying.
-    store = SqliteStore(":memory:")
-    search_id = _seed_search(store)
-    scraper = StubScraper(ValueError("jobspy exploded"), [_posting("j-1")])
-    llm = StubJudge()
-    notifier = StubNotifier()
-
-    with pytest.raises(ValueError, match="jobspy exploded"):
-        asyncio.run(poll_one(store, scraper, search_id))
-    assert store.has_polled(search_id) is False
-
-    asyncio.run(poll_one(store, scraper, search_id))
-    asyncio.run(judge_pending(store, llm, [search_id]))
-    asyncio.run(notify_pending(store, notifier, [search_id]))
-
-    assert store.has_polled(search_id) is True
-    assert llm.calls == []
-    assert notifier.sent == []
-    assert store.is_seen(search_id, "linkedin", "j-1") is True
-
-
 def test_run_scrapes_jitters_and_inserts_pending():
     store = SqliteStore(":memory:", now_fn=lambda: 0.0)
     search_id = _seed_search(store)
-    store.mark_polled(search_id)  # the seeding poll already happened
     scraper = StubScraper([_posting()])
     judge_wake = asyncio.Event()
     sleeps: list[float] = []
@@ -459,7 +403,6 @@ def test_failing_search_is_not_hot_retried(caplog):
     # like a rate limit.
     store = SqliteStore(":memory:", now_fn=lambda: 0.0)
     search_id = _seed_search(store)
-    store.mark_polled(search_id)
     scraper = StubScraper(ValueError("jobspy exploded"), ValueError("jobspy exploded"))
     judge_wake = asyncio.Event()
     sleeps: list[float] = []
@@ -496,12 +439,10 @@ def test_run_paces_scrapes_within_a_burst():
     # scrape is followed by a small random pause (1–3 seconds).
     store = SqliteStore(":memory:", now_fn=lambda: 0.0)
     criteria_id = store.upsert_criteria(CRITERIA)
-    a_id = store.add_search(criteria_id, SearchParameters(["linkedin"], "go", "Cairo"))
-    b_id = store.add_search(
+    store.add_search(criteria_id, SearchParameters(["linkedin"], "go", "Cairo"))
+    store.add_search(
         criteria_id, SearchParameters(["linkedin"], "golang", "Cairo")
     )
-    store.mark_polled(a_id)
-    store.mark_polled(b_id)
     scraper = PerSearchScraper({"go": [], "golang": []})
     judge_wake = asyncio.Event()
     sleeps: list[float] = []
@@ -544,7 +485,6 @@ def _dated_posting(job_id: str, days_ago: int) -> JobPosting:
 def test_old_postings_are_filtered_out(caplog):
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
-    store.mark_polled(search_id)
     fresh = _dated_posting("j-fresh", 1)
     old = _dated_posting("j-old", 10)
     undated = _posting("j-undated")  # no date on the board: must survive
@@ -567,7 +507,6 @@ def test_age_window_boundary_is_inclusive():
     # does not — and the window itself is settable per call.
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
-    store.mark_polled(search_id)
     edge = _dated_posting("j-edge", 1)
     stale = _dated_posting("j-stale", 2)
     scraper = StubScraper([edge, stale])
@@ -586,7 +525,6 @@ def test_unparseable_date_posting_is_kept():
     # something unparseable; a formatting quirk must never lose a real job.
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
-    store.mark_polled(search_id)
     weird = JobPosting(
         board="indeed",
         board_job_id="j-weird",
@@ -613,7 +551,6 @@ def test_run_forwards_configured_age_window(caplog):
     # *configured* window ran — the default 3-day one would keep it.
     store = SqliteStore(":memory:", now_fn=lambda: 0.0)
     search_id = _seed_search(store)
-    store.mark_polled(search_id)
     scraper = StubScraper([_dated_posting("j-1", 2)])
     cfg = Config(
         telegram_bot_token="t",
@@ -655,8 +592,6 @@ def test_judge_failure_for_one_search_does_not_kill_the_batch(caplog):
         SearchParameters(["linkedin"], "java", "Alexandria"),
     )
     # Both searches have already been seeded by an earlier poll.
-    store.mark_polled(go_id)
-    store.mark_polled(java_id)
     go_posting = _posting(description="go role desc")
     java_posting = JobPosting(
         board="linkedin",
@@ -709,8 +644,14 @@ def test_keyword_edit_drives_next_scrape_without_renotifying():
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)  # search_term "go"
     first = StubScraper([_posting("j-1")])
-    asyncio.run(poll_one(store, first, search_id))  # seed poll
+    asyncio.run(poll_one(store, first, search_id))
     assert first.calls[0].search_term == "go"  # pre-edit scrape
+    # The pre-edit poll's posting is judged and notified like any other.
+    first_llm = StubJudge((True, "matches"))
+    first_notifier = StubNotifier()
+    asyncio.run(judge_pending(store, first_llm, [search_id]))
+    asyncio.run(notify_pending(store, first_notifier, [search_id]))
+    assert first_notifier.sent == [format_notification(_posting("j-1"))]
 
     asyncio.run(update_keywords(store, search_id, "golang cairo remote"))
 
@@ -737,7 +678,6 @@ def test_bot_send_error_does_not_kill_the_loop():
     # posting is never re-judged: it is already JUDGED, just un-notified.
     store = SqliteStore(":memory:", now_fn=lambda: 0.0)
     search_id = _seed_search(store)
-    store.mark_polled(search_id)
     scraper = StubScraper([_posting()])
     llm = StubJudge((True, "matches"))
     notifier = ExplodingNotifier(RuntimeError("telegram is down"))
@@ -757,7 +697,6 @@ def test_bot_send_error_does_not_kill_the_loop():
 def test_poll_one_persists_judge_reason(caplog):
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
-    store.mark_polled(search_id)
     scraper = StubScraper([_posting()])
     llm = StubJudge((False, "wrong stack"))
     notifier = StubNotifier()
@@ -771,7 +710,6 @@ def test_poll_one_persists_judge_reason(caplog):
 def test_poll_one_logs_scrape_and_judge(caplog):
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
-    store.mark_polled(search_id)
     scraper = StubScraper([_posting("j-1"), _posting("j-2")])
     llm = StubJudge((True, "matches"), (False, "no"))
     notifier = StubNotifier()
@@ -781,7 +719,7 @@ def test_poll_one_logs_scrape_and_judge(caplog):
     assert "inserted 2 new postings" in caplog.text
 
 
-def test_seed_poll_stores_title_and_link():
+def test_first_poll_stores_title_and_link():
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
     scraper = StubScraper([_posting()])
@@ -789,13 +727,14 @@ def test_seed_poll_stores_title_and_link():
     row = store.list_jobs(10, 0)[0]
     assert row.title == "Backend Engineer"
     assert row.job_url == "https://jobs.example/1"
-    assert row.decision == "UNKNOWN"
+    # No silent seed anymore: the posting is queued for judging, not
+    # pre-marked with an empty verdict.
+    assert [j.board_job_id for j in store.pending_jobs(search_id)] == ["j-1"]
 
 
 def test_poll_one_persists_location_date_and_remote():
     store = SqliteStore(":memory:")
     sid = _seed_search(store)
-    store.mark_polled(sid)  # skip the seed path; go straight to judging
     posted = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
     posting = JobPosting(
         board="linkedin",

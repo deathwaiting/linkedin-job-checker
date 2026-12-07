@@ -18,9 +18,11 @@ Stage 3 — **notify**: :func:`notify_pending` sends every suitable but
 undelivered posting (a failed send leaves it pending for the next
 pass); :func:`notify_loop` runs it event-driven off :data:`notify_wake`.
 
-Seeding is preserved throughout: the first non-empty poll of a search
-only marks the board seen (no judge, no notifications), so a new
-search never floods the user.
+Flood containment is not a per-search "first poll" special case: the
+scrape stage drops postings older than the configured age window
+(:attr:`Config.max_posting_age_days`) and only suitability-approved
+postings are ever sent, so even a brand-new search's first poll reaches
+the user with recent matches at most — nothing more.
 """
 
 from __future__ import annotations
@@ -129,19 +131,11 @@ async def poll_one(
 ) -> int:
     """Poll one search: scrape and insert new postings (the scrape stage).
 
-    This is the first of three pipeline stages. It scrapes a due search
-    and records every result in the store as ``PENDING`` — it neither
-    judges nor notifies, which are now separate stages driven by
-    :func:`judge_pending` and :func:`notify_pending`.
-
-    The first poll that actually returns postings still only seeds the
-    dedup table (``mark_seen`` for every result, ``mark_polled``) so a
-    new search never dumps the whole board on the user. An empty or
-    failed scrape does not count as seeded, so a partial first poll can
-    never flood later polls. Seeded postings are marked seen for the
-    search but never judged: the judge stage only consumes postings of
-    searches that have completed their seed poll
-    (:meth:`Store.has_polled`).
+    This is the first of three pipeline stages. It scrapes a due search,
+    drops postings older than ``max_posting_age_days``, and records every
+    remaining result in the store as ``PENDING`` — it neither judges nor
+    notifies, which are separate stages driven by :func:`judge_pending`
+    and :func:`notify_pending`.
 
     Postings a later poll re-surfaces are skipped via
     :meth:`Store.is_seen` (local) and :meth:`Store.is_seen_anywhere`
@@ -151,8 +145,8 @@ async def poll_one(
 
     Raises:
         ScrapeRateLimited: the board rate-limited the scrape; propagated
-            so the scheduler can back off. Nothing is seeded in that
-            case, so a retry still seeds rather than judge.
+            so the scheduler can back off. Nothing is recorded in that
+            case, so a retry starts from scratch.
         Exception: any other scrape/store failure propagates; :func:`run`
             logs it, backs off, and moves on.
     """
@@ -168,37 +162,6 @@ async def poll_one(
     logger.info(
         "filtered out %d old postings", len(fetched_postings) - len(postings)
     )
-    if not store.has_polled(search_id):
-        # First poll: seed silently — but only once the board actually
-        # answered with postings.
-        if not postings:
-            return 0
-        logger.info(
-            "seeding search %s: %d existing postings marked seen "
-            "(no judge, no notifications — this is the first poll)",
-            search_id,
-            len(postings),
-        )
-        for posting in postings:
-            store.mark_seen(
-                search_id,
-                posting.board,
-                posting.board_job_id,
-                title=posting.title,
-                company=posting.company,
-                company_url=posting.company_url,
-                job_url=posting.job_url,
-                description=posting.description,
-                location=posting.location,
-                date_posted=posting.date_posted,
-                is_remote=posting.is_remote,
-            )
-            # Seeded postings are recorded as already-judged with no
-            # verdict (suitability UNKNOWN), so they are never judged or
-            # notified — the whole point of the first-poll seed.
-            store.mark_judged(search_id, posting.board, posting.board_job_id, "UNKNOWN")
-        store.mark_polled(search_id)
-        return 0
     inserted = 0
     for posting in postings:
         if store.is_seen(search_id, posting.board, posting.board_job_id):

@@ -129,14 +129,14 @@ def test_end_to_end_new_posting_notified() -> None:
     criteria_text = store.get_criteria_text(searches[0].criteria_id)
     assert criteria_text == CRITERIA
 
-    # Poll 1: the board already carries one posting, so the first poll
-    # only seeds it — recorded seen, never judged, never notified.
+    # Poll 1: the board already carries one posting. There is no silent
+    # seed anymore — it is inserted like any posting, then judged and
+    # notified once the stages run.
     scraper.board = [
         _posting("java-41", "Java Engineer", "An older Java role already on the board.")
     ]
     asyncio.run(poll_one(store, scraper, search_id))
-    assert store.has_polled(search_id) is True
-    assert llm.judge_calls == []
+    assert llm.judge_calls == []  # the scrape stage alone judges nothing
     assert bot.sent == []
     # The search scraped is the one materialized from the criteria.
     assert len(scraper.calls) == 1
@@ -145,38 +145,43 @@ def test_end_to_end_new_posting_notified() -> None:
     assert scraper.calls[0].search_term == "engineer java"
     assert scraper.calls[0].is_remote is False
 
+    older = _posting(
+        "java-41", "Java Engineer", "An older Java role already on the board."
+    )
+    asyncio.run(judge_pending(store, llm, [search_id]))
+    asyncio.run(notify_pending(store, bot, [search_id]))
+    assert llm.judge_calls == [
+        ("An older Java role already on the board.", CRITERIA)
+    ]
+    assert bot.sent == [format_notification(older)]
+
     # A new job appears on the board; poll 2 inserts it (no judge, no
     # notify yet — those are separate stages driven explicitly).
-    scraper.board = [
-        _posting(
-            "java-41", "Java Engineer", "An older Java role already on the board."
-        ),
-        _posting(),
-    ]
+    scraper.board = [older, _posting()]
     asyncio.run(poll_one(store, scraper, search_id))
-    assert llm.judge_calls == []
-    assert bot.sent == []
+    assert len(llm.judge_calls) == 1
+    assert len(bot.sent) == 1
 
     # The judge stage judges the pending posting; the notify stage sends it.
     asyncio.run(judge_pending(store, llm, [search_id]))
-    assert llm.judge_calls == [("Hybrid Java backend role in Cairo.", CRITERIA)]
+    assert llm.judge_calls[-1] == ("Hybrid Java backend role in Cairo.", CRITERIA)
     asyncio.run(notify_pending(store, bot, [search_id]))
-    assert bot.sent == [format_notification(_posting())]
+    assert len(bot.sent) == 2
 
     # The notification is the formatted posting: the job link first, then
     # title @ company, the company link, and the description.
-    message = bot.sent[0]
+    message = bot.sent[-1]
     assert "https://jobs.example/java-42" in message
     assert "Java Backend Engineer" in message
     assert "Acme" in message
 
-    # Poll 3: same board, same posting. Dedup holds end to end — no
+    # Poll 3: same board, same postings. Dedup holds end to end — no
     # second judge call, no second notification.
     asyncio.run(poll_one(store, scraper, search_id))
     asyncio.run(judge_pending(store, llm, [search_id]))
     asyncio.run(notify_pending(store, bot, [search_id]))
-    assert len(llm.judge_calls) == 1
-    assert len(bot.sent) == 1
+    assert len(llm.judge_calls) == 2
+    assert len(bot.sent) == 2
     assert store.is_seen(search_id, "linkedin", "java-42") is True
 
 

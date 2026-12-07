@@ -84,7 +84,6 @@ class Notifier:
 def test_poll_one_inserts_but_does_not_judge_or_notify():
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
-    store.mark_polled(search_id)  # seed already happened
     scraper = Scraper([_posting()])
 
     asyncio.run(poll_one(store, scraper, search_id))
@@ -97,7 +96,6 @@ def test_poll_one_inserts_but_does_not_judge_or_notify():
 def test_judge_pending_judges_and_writes_verdicts():
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
-    store.mark_polled(search_id)
     store.mark_seen(
         search_id, "linkedin", "j-1", title="Backend", company="Acme", job_url="u"
     )
@@ -122,7 +120,6 @@ def test_judge_pending_judges_and_writes_verdicts():
 def test_notify_pending_sends_suitable_only():
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
-    store.mark_polled(search_id)
     store.mark_seen(search_id, "linkedin", "j-1", title="A", job_url="https://a")
     store.mark_judged(search_id, "linkedin", "j-1", "SUITABLE", "matches")
     notifier = Notifier()
@@ -138,7 +135,6 @@ def test_notify_pending_sends_suitable_only():
 def test_run_scrape_loop_signals_wakeup_and_stops():
     store = SqliteStore(":memory:", now_fn=lambda: 0.0)
     search_id = _seed_search(store)
-    store.mark_polled(search_id)
     scraper = Scraper([_posting()])
 
     judge_wake = asyncio.Event()

@@ -151,7 +151,6 @@ def test_update_search_params_overrides_in_place(tmp_path):
         cid, SearchParameters(["linkedin"], "go", "Cairo", hours_old=12)
     )
     store.mark_seen(sid, "linkedin", "j-1")
-    store.mark_polled(sid)
     store.touch_search(sid, next_poll_at=500.0)
 
     store.update_search_params(
@@ -163,19 +162,18 @@ def test_update_search_params_overrides_in_place(tmp_path):
     assert row.params.location == "Riyadh"
     assert row.params.is_remote is True
     # Only the params changed: id, criteria, enabled state, schedule, and
-    # poll/dedup history all survive the edit untouched.
+    # dedup history all survive the edit untouched.
     assert row.criteria_id == cid
     assert row.enabled is True
     assert store.get_next_poll_due(now=100.0) == []  # schedule kept (500 > 100)
     assert store.get_next_poll_due(now=500.0) == [sid]
-    assert store.has_polled(sid) is True
     assert store.is_seen(sid, "linkedin", "j-1") is True
     assert store.is_seen(sid, "linkedin", "j-2") is False
 
 
 def test_update_search_params_unknown_id_is_no_op(tmp_path):
     store = SqliteStore(str(tmp_path / "noop.db"))
-    # Mirrors mark_polled/cancel_search: unknown ids never raise.
+    # Mirrors cancel_search: unknown ids never raise.
     store.update_search_params("missing", SearchParameters(["linkedin"], "x", "y"))
     assert store.list_searches() == []
 
@@ -228,27 +226,10 @@ def test_get_criteria_text_roundtrip():
         store.get_criteria_text("missing")
 
 
-def test_has_polled_and_mark_polled():
-    store = SqliteStore(":memory:")
-    cid = store.upsert_criteria("go roles")
-    sid = store.add_search(cid, SearchParameters(["linkedin"], "go", "Cairo"))
-    assert store.has_polled(sid) is False
-    store.mark_polled(sid)
-    assert store.has_polled(sid) is True
-    # Idempotent: re-marking a polled search changes nothing.
-    store.mark_polled(sid)
-    assert store.has_polled(sid) is True
-
-
-def test_mark_polled_on_unknown_search_is_no_op():
-    store = SqliteStore(":memory:")
-    store.mark_polled("missing")  # must not raise
-    assert store.has_polled("missing") is False
-
-
 def test_polled_once_column_migrates_for_older_databases(tmp_path):
     # A database written by the previous schema (no polled_once column)
-    # must be migrated in place when opened.
+    # must be migrated in place when opened. The column itself is legacy
+    # now (nothing reads or writes it), but old databases still carry it.
     db = str(tmp_path / "old.db")
     conn = sqlite3.connect(db)
     conn.executescript(
@@ -276,10 +257,13 @@ def test_polled_once_column_migrates_for_older_databases(tmp_path):
     conn.commit()
     conn.close()
 
-    store = SqliteStore(db)
-    assert store.has_polled("s1") is False
-    store.mark_polled("s1")
-    assert store.has_polled("s1") is True
+    store = SqliteStore(db)  # must not raise: migration runs in place
+    columns = {row[1] for row in _fetch_all(db, "PRAGMA table_info(searches)")}
+    assert "polled_once" in columns
+    # The migrated column defaults cleanly and the search works normally.
+    rows = _fetch_all(db, "SELECT polled_once FROM searches WHERE id = ?", ("s1",))
+    assert rows == [(0,)]
+    assert [s.id for s in store.list_searches()] == ["s1"]
 
 
 def test_jobs_table_stores_title_link_and_decision_reason(tmp_path):
