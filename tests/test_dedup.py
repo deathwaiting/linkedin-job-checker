@@ -11,6 +11,7 @@ never judges or notifies again.
 from __future__ import annotations
 
 import asyncio
+import datetime
 
 from linkedin_job_checker.parameters import SearchParameters
 from linkedin_job_checker.scheduler import judge_pending, notify_pending, poll_one
@@ -249,6 +250,9 @@ def test_overlap_path_persists_location_date_and_remote() -> None:
     store.mark_polled(golang_id)
 
     def posting() -> JobPosting:
+        posted = (
+            datetime.date.today() - datetime.timedelta(days=1)
+        ).isoformat()  # inside the default age window
         return JobPosting(
             board="linkedin",
             board_job_id="j-1",
@@ -258,7 +262,7 @@ def test_overlap_path_persists_location_date_and_remote() -> None:
             company_url="https://acme.example",
             description="Go backend role",
             location="Cairo, Egypt",
-            date_posted="2026-12-01",
+            date_posted=posted,
             is_remote=True,
         )
 
@@ -273,5 +277,7 @@ def test_overlap_path_persists_location_date_and_remote() -> None:
     rows = store.list_jobs(10, 0)
     overlap_row = next(r for r in rows if r.board_job_id == "j-1")
     assert overlap_row.location == "Cairo, Egypt"
-    assert overlap_row.date_posted == "2026-12-01"
+    assert overlap_row.date_posted == (
+        datetime.date.today() - datetime.timedelta(days=1)
+    ).isoformat()
     assert overlap_row.is_remote is True

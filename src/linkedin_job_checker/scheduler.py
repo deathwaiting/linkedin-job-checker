@@ -26,13 +26,14 @@ search never floods the user.
 from __future__ import annotations
 
 import asyncio
+import datetime
 import logging
 import random
 import time
 from collections.abc import Awaitable, Callable
 from typing import Protocol
 
-from linkedin_job_checker.config import Config
+from linkedin_job_checker.config import DEFAULT_MAX_POSTING_AGE_DAYS, Config
 from linkedin_job_checker.notify import format_notification
 from linkedin_job_checker.parameters import SearchParameters
 from linkedin_job_checker.scraper import JobPosting, ScrapeRateLimited
@@ -44,8 +45,8 @@ from linkedin_job_checker.store import JobRecord, Search, Store, SuitabilityStat
 _IDLE_SLEEP_SECONDS = 30.0
 #: Random pause between scrapes within one cycle (1–3 seconds), so a
 #: burst of due searches does not hammer the boards back-to-back.
-_PACE_MIN_SECONDS = 1.0
-_PACE_MAX_SECONDS = 3.0
+_PACE_MIN_SECONDS = 30.0
+_PACE_MAX_SECONDS = 60.0
 #: Ceiling for the exponential rate-limit backoff (24 hours).
 _BACKOFF_CAP_SECONDS = 24 * 60 * 60.0
 
@@ -104,10 +105,27 @@ def _search(store: Store, search_id: str) -> Search:
     raise ValueError(f"unknown search: {search_id}")
 
 
+def _posted_within(date_text: str, cutoff: datetime.date) -> bool:
+    """Whether a posting's ISO ``date_posted`` falls within the age window.
+
+    Empty or unparseable dates are **kept**: losing a real job to a
+    formatting quirk is worse than letting an old one through, and some
+    boards simply do not report exact dates (JobSpy's ``hours_old`` still
+    scopes those server-side).
+    """
+    try:
+        posted = datetime.date.fromisoformat(date_text)
+    except ValueError:
+        return True
+    return posted >= cutoff
+
+
 async def poll_one(
     store: Store,
     scraper: Scraper,
     search_id: str,
+    *,
+    max_posting_age_days: int = DEFAULT_MAX_POSTING_AGE_DAYS,
 ) -> int:
     """Poll one search: scrape and insert new postings (the scrape stage).
 
@@ -138,8 +156,18 @@ async def poll_one(
         Exception: any other scrape/store failure propagates; :func:`run`
             logs it, backs off, and moves on.
     """
-    postings = await scraper(_search(store, search_id).params)
-    logger.info("jobspy returned %d postings for search %s", len(postings), search_id)
+    fetched_postings = await scraper(_search(store, search_id).params)
+
+    logger.info(
+        "jobspy returned %d postings for search %s", len(fetched_postings), search_id
+    )
+
+    cutoff = datetime.date.today() - datetime.timedelta(days=max_posting_age_days)
+    postings = [p for p in fetched_postings if _posted_within(p.date_posted, cutoff)]
+
+    logger.info(
+        "filtered out %d old postings", len(fetched_postings) - len(postings)
+    )
     if not store.has_polled(search_id):
         # First poll: seed silently — but only once the board actually
         # answered with postings.
@@ -367,7 +395,12 @@ async def run(
         inserted_any = False
         for search_id in store.get_next_poll_due(now):
             try:
-                inserted = await poll_one(store, scraper, search_id)
+                inserted = await poll_one(
+                    store,
+                    scraper,
+                    search_id,
+                    max_posting_age_days=config.max_posting_age_days,
+                )
                 inserted_any = inserted_any or inserted > 0
             except ScrapeRateLimited:
                 failures[search_id] = failures.get(search_id, 0) + 1

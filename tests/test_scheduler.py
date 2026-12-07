@@ -10,6 +10,7 @@ stages through the ``_poll`` helper, mirroring how ``main`` wires the loops.
 from __future__ import annotations
 
 import asyncio
+import datetime
 from typing import Any
 
 import pytest
@@ -20,6 +21,8 @@ from linkedin_job_checker.notify import format_notification
 from linkedin_job_checker.parameters import SearchParameters
 from linkedin_job_checker.scheduler import (
     _IDLE_SLEEP_SECONDS,
+    _PACE_MAX_SECONDS,
+    _PACE_MIN_SECONDS,
     judge_pending,
     notify_pending,
     poll_one,
@@ -445,7 +448,7 @@ def test_rate_limited_search_backs_off_exponentially_without_notify():
     assert sleeps.count(_IDLE_SLEEP_SECONDS) == 2
     paces = [s for s in sleeps if s != _IDLE_SLEEP_SECONDS]
     assert len(paces) == 2
-    assert all(1.0 <= p <= 3.0 for p in paces)
+    assert all(_PACE_MIN_SECONDS <= p <= _PACE_MAX_SECONDS for p in paces)
 
 
 def test_failing_search_is_not_hot_retried(caplog):
@@ -517,10 +520,127 @@ def test_run_paces_scrapes_within_a_burst():
     )
 
     assert len(scraper.calls) == 2  # both due searches scraped, in one cycle
-    # One pacing sleep per scrape, each inside the 1–3s window.
+    # One pacing sleep per scrape, each inside the paced window.
     assert len(sleeps) == 2
-    assert all(1.0 <= p <= 3.0 for p in sleeps)
+    assert all(_PACE_MIN_SECONDS <= p <= _PACE_MAX_SECONDS for p in sleeps)
     assert _IDLE_SLEEP_SECONDS not in sleeps  # stopped before the idle sleep
+
+
+def _dated_posting(job_id: str, days_ago: int) -> JobPosting:
+    """A posting whose ``date_posted`` is ``days_ago`` days before today."""
+    posted = (datetime.date.today() - datetime.timedelta(days=days_ago)).isoformat()
+    return JobPosting(
+        board="linkedin",
+        board_job_id=job_id,
+        title="Backend Engineer",
+        company="Acme",
+        job_url=f"https://jobs.example/{job_id}",
+        company_url="https://acme.example",
+        description="Go backend role",
+        date_posted=posted,
+    )
+
+
+def test_old_postings_are_filtered_out(caplog):
+    store = SqliteStore(":memory:")
+    search_id = _seed_search(store)
+    store.mark_polled(search_id)
+    fresh = _dated_posting("j-fresh", 1)
+    old = _dated_posting("j-old", 10)
+    undated = _posting("j-undated")  # no date on the board: must survive
+    scraper = StubScraper([fresh, old, undated])
+    llm = StubJudge((True, "matches"), (True, "matches"))
+    notifier = StubNotifier()
+
+    with caplog.at_level("INFO"):
+        _poll(store, scraper, llm, notifier, search_id)
+
+    assert "filtered out 1 old postings" in caplog.text
+    # The stale posting never reaches the judge or the user; the fresh and
+    # the undated ones do, in scrape order.
+    assert notifier.sent == [format_notification(fresh), format_notification(undated)]
+    assert store.pending_jobs(search_id) == []
+
+
+def test_age_window_boundary_is_inclusive():
+    # A posting dated exactly the window old survives; one day past it
+    # does not — and the window itself is settable per call.
+    store = SqliteStore(":memory:")
+    search_id = _seed_search(store)
+    store.mark_polled(search_id)
+    edge = _dated_posting("j-edge", 1)
+    stale = _dated_posting("j-stale", 2)
+    scraper = StubScraper([edge, stale])
+    llm = StubJudge((True, "matches"))
+    notifier = StubNotifier()
+
+    asyncio.run(poll_one(store, scraper, search_id, max_posting_age_days=1))
+    asyncio.run(judge_pending(store, llm, [search_id]))
+    asyncio.run(notify_pending(store, notifier, [search_id]))
+
+    assert notifier.sent == [format_notification(edge)]
+
+
+def test_unparseable_date_posting_is_kept():
+    # Boards without exact dates (e.g. Indeed intervals) stringify to
+    # something unparseable; a formatting quirk must never lose a real job.
+    store = SqliteStore(":memory:")
+    search_id = _seed_search(store)
+    store.mark_polled(search_id)
+    weird = JobPosting(
+        board="indeed",
+        board_job_id="j-weird",
+        title="Backend Engineer",
+        company="Acme",
+        job_url="https://jobs.example/w",
+        company_url="https://acme.example",
+        description="Go backend role",
+        date_posted="30+ days ago",
+    )
+    scraper = StubScraper([weird])
+    llm = StubJudge((True, "matches"))
+    notifier = StubNotifier()
+
+    _poll(store, scraper, llm, notifier, search_id)
+
+    assert notifier.sent == [format_notification(weird)]
+
+
+def test_run_forwards_configured_age_window(caplog):
+    # The window comes from config: with a 1-day window a 2-day-old
+    # posting must be filtered before it ever reaches the judge queue.
+    # Asserting the filter log (not just the empty queue) pins that the
+    # *configured* window ran — the default 3-day one would keep it.
+    store = SqliteStore(":memory:", now_fn=lambda: 0.0)
+    search_id = _seed_search(store)
+    store.mark_polled(search_id)
+    scraper = StubScraper([_dated_posting("j-1", 2)])
+    cfg = Config(
+        telegram_bot_token="t",
+        openrouter_api_key="k",
+        poll_min_minutes=20,
+        poll_max_minutes=45,
+        max_posting_age_days=1,
+    )
+    judge_wake = asyncio.Event()
+    sleeps: list[float] = []
+
+    with caplog.at_level("INFO"):
+        asyncio.run(
+            run(
+                cfg,
+                store,
+                scraper,
+                judge_wake,
+                should_stop=lambda: True,
+                now_fn=lambda: 1_000.0,
+                sleep_fn=_recording_sleep(sleeps),
+            )
+        )
+
+    assert "filtered out 1 old postings" in caplog.text
+    assert store.pending_jobs(search_id) == []
+    assert judge_wake.is_set() is False  # nothing inserted: judge stays asleep
 
 
 def test_judge_failure_for_one_search_does_not_kill_the_batch(caplog):
@@ -676,6 +796,7 @@ def test_poll_one_persists_location_date_and_remote():
     store = SqliteStore(":memory:")
     sid = _seed_search(store)
     store.mark_polled(sid)  # skip the seed path; go straight to judging
+    posted = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
     posting = JobPosting(
         board="linkedin",
         board_job_id="j-1",
@@ -685,7 +806,7 @@ def test_poll_one_persists_location_date_and_remote():
         company_url="https://acme.example",
         description="Go backend role",
         location="Cairo, Egypt",
-        date_posted="2026-12-01",
+        date_posted=posted,
         is_remote=True,
     )
     scraper = StubScraper([posting])
@@ -694,5 +815,5 @@ def test_poll_one_persists_location_date_and_remote():
     _poll(store, scraper, llm, notifier, sid)
     row = store.list_jobs(10, 0)[0]
     assert row.location == "Cairo, Egypt"
-    assert row.date_posted == "2026-12-01"
+    assert row.date_posted == posted
     assert row.is_remote is True
