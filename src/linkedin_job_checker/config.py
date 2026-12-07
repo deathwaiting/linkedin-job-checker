@@ -24,6 +24,9 @@ DEFAULT_DB_PATH = "data/jobs.db"
 DEFAULT_API_PORT = 8080
 #: Default first-poll stagger window, in seconds (``STAGGER_SECONDS`` in env).
 DEFAULT_STAGGER_SECONDS = 600
+#: Default posting-age window, in days (``POSTING_MAX_AGE_DAYS`` in env):
+#: postings older than this are filtered out at scrape time.
+DEFAULT_MAX_POSTING_AGE_DAYS = 3
 
 
 @dataclass(frozen=True)
@@ -41,6 +44,7 @@ class Config:
     api_password: str = ""
     api_port: int = DEFAULT_API_PORT
     stagger_seconds: int = DEFAULT_STAGGER_SECONDS
+    max_posting_age_days: int = DEFAULT_MAX_POSTING_AGE_DAYS
 
 
 def _read_str(name: str, default: str = "") -> str:
@@ -99,4 +103,7 @@ def load_config() -> Config:
         api_password=_read_str("API_PASSWORD"),
         api_port=_read_int("API_PORT", DEFAULT_API_PORT),
         stagger_seconds=_read_int("STAGGER_SECONDS", DEFAULT_STAGGER_SECONDS),
+        max_posting_age_days=_read_int(
+            "POSTING_MAX_AGE_DAYS", DEFAULT_MAX_POSTING_AGE_DAYS
+        ),
     )

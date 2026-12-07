@@ -76,6 +76,19 @@ def test_load_config_reads_api_and_stagger(monkeypatch):
     assert cfg.stagger_seconds == 120
 
 
+def test_max_posting_age_days_defaults_to_three(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    assert load_config().max_posting_age_days == 3
+
+
+def test_max_posting_age_days_env_override(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.setenv("POSTING_MAX_AGE_DAYS", "7")
+    assert load_config().max_posting_age_days == 7
+
+
 def test_api_password_is_trimmed(monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")
