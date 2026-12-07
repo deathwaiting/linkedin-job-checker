@@ -25,6 +25,28 @@ from linkedin_job_checker.parameters import SearchParameters
 from linkedin_job_checker.store import JobRecord, Search, Store, SuitabilityState
 from linkedin_job_checker.tsid import new_tsid
 
+
+def _job_record(row: sqlite3.Row) -> JobRecord:
+    """Map one ``jobs`` row onto a :class:`JobRecord`."""
+    return JobRecord(
+        id=int(row["id"]),
+        board=str(row["board"]),
+        board_job_id=str(row["board_job_id"]),
+        title=str(row["title"]),
+        company=str(row["company"]),
+        company_url=str(row["company_url"]),
+        job_url=str(row["job_url"]),
+        description=str(row["description"]),
+        decision=row["suitability"],
+        decision_reason=(
+            None if row["decision_reason"] is None else str(row["decision_reason"])
+        ),
+        location=str(row["location"]),
+        date_posted=str(row["date_posted"]),
+        is_remote=(None if row["is_remote"] is None else bool(row["is_remote"])),
+    )
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     chat_id INTEGER PRIMARY KEY
@@ -50,11 +72,15 @@ CREATE TABLE IF NOT EXISTS jobs (
     board_job_id TEXT NOT NULL,
     suitability TEXT NOT NULL DEFAULT 'UNKNOWN',
     title TEXT NOT NULL DEFAULT '',
+    company TEXT NOT NULL DEFAULT '',
+    company_url TEXT NOT NULL DEFAULT '',
     job_url TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
     decision_reason TEXT,
     location TEXT NOT NULL DEFAULT '',
     date_posted TEXT NOT NULL DEFAULT '',
     is_remote INTEGER,
+    judge_state TEXT NOT NULL DEFAULT 'PENDING',
     PRIMARY KEY (search_id, board, board_job_id)
 );
 """
@@ -90,6 +116,7 @@ class SqliteStore(Store):
         self._conn.executescript(_SCHEMA)
         self._migrate_polled_once()
         self._migrate_job_fields()
+        self._migrate_judge_state()
 
     def _migrate_polled_once(self) -> None:
         """Add the ``polled_once`` column to pre-existing databases.
@@ -124,11 +151,43 @@ class SqliteStore(Store):
             ("location", "TEXT NOT NULL DEFAULT ''"),
             ("date_posted", "TEXT NOT NULL DEFAULT ''"),
             ("is_remote", "INTEGER"),
+            ("company", "TEXT NOT NULL DEFAULT ''"),
+            ("company_url", "TEXT NOT NULL DEFAULT ''"),
+            ("description", "TEXT NOT NULL DEFAULT ''"),
         ]
         with self._conn:
             for name, ddl in additions:
                 if name not in columns:
                     self._conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {ddl}")
+
+    def _migrate_judge_state(self) -> None:
+        """Add the ``judge_state`` column and backfill existing rows.
+
+        Rows written before the three-stage pipeline split carry no state.
+        Their ``suitability`` is the best signal available: anything not
+        ``UNKNOWN`` was clearly judged, and a ``SUITABLE`` that was judged
+        in-process must have been notified too, so backfill those to
+        ``NOTIFIED``; ``NOT_SUITABLE`` to ``JUDGED``; everything else
+        (``UNKNOWN``) to ``PENDING`` so the judge loop picks it up.
+        """
+        columns = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(jobs)")
+        }
+        if "judge_state" not in columns:
+            with self._conn:
+                self._conn.execute(
+                    "ALTER TABLE jobs ADD COLUMN judge_state TEXT NOT NULL"
+                    " DEFAULT 'PENDING'"
+                )
+                self._conn.execute(
+                    "UPDATE jobs SET judge_state = 'JUDGED'"
+                    " WHERE suitability = 'NOT_SUITABLE'"
+                )
+                self._conn.execute(
+                    "UPDATE jobs SET judge_state = 'NOTIFIED'"
+                    " WHERE suitability = 'SUITABLE'"
+                )
 
     def register_user(self, chat_id: int) -> bool:
         """Register the first chat id; later, different ids are rejected."""
@@ -276,30 +335,37 @@ class SqliteStore(Store):
         board_job_id: str,
         *,
         title: str = "",
+        company: str = "",
+        company_url: str = "",
         job_url: str = "",
+        description: str = "",
         location: str = "",
         date_posted: str = "",
         is_remote: bool | None = None,
     ) -> None:
         """Insert the dedup key, keeping any existing row (and its suitability).
 
-        ``title``/``job_url``/``location``/``date_posted``/``is_remote`` are
-        stored only on insert, so re-marking an already-seen posting never
-        clobbers a judged decision's data.
+        ``title``/``company``/``company_url``/``job_url``/``description``/
+        ``location``/``date_posted``/``is_remote`` are stored only on
+        insert, so re-marking an already-seen posting never clobbers a
+        judged decision's data.
         """
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT OR IGNORE INTO jobs"
-                " (id, search_id, board, board_job_id, title, job_url,"
-                " location, date_posted, is_remote)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " (id, search_id, board, board_job_id, title, company, company_url,"
+                " job_url, description, location, date_posted, is_remote)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     new_tsid(),
                     search_id,
                     board,
                     board_job_id,
                     title,
+                    company,
+                    company_url,
                     job_url,
+                    description,
                     location,
                     date_posted,
                     None if is_remote is None else int(is_remote),
@@ -330,31 +396,13 @@ class SqliteStore(Store):
         """Return job rows ordered by TSID ``id`` descending, paginated."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, board, board_job_id, title, job_url, suitability,"
-                " decision_reason, location, date_posted, is_remote"
+                "SELECT id, board, board_job_id, title, company, company_url,"
+                " job_url, description, suitability, decision_reason, location,"
+                " date_posted, is_remote"
                 " FROM jobs ORDER BY id DESC LIMIT ? OFFSET ?",
                 (limit, offset),
             ).fetchall()
-        return [
-            JobRecord(
-                id=int(row["id"]),
-                board=str(row["board"]),
-                board_job_id=str(row["board_job_id"]),
-                title=str(row["title"]),
-                job_url=str(row["job_url"]),
-                decision=row["suitability"],
-                decision_reason=(
-                    None if row["decision_reason"] is None
-                    else str(row["decision_reason"])
-                ),
-                location=str(row["location"]),
-                date_posted=str(row["date_posted"]),
-                is_remote=(
-                    None if row["is_remote"] is None else bool(row["is_remote"])
-                ),
-            )
-            for row in rows
-        ]
+        return [_job_record(row) for row in rows]
 
     def count_jobs(self) -> int:
         """Return the total number of job rows."""
@@ -414,4 +462,63 @@ class SqliteStore(Store):
         with self._lock, self._conn:
             self._conn.execute(
                 "UPDATE searches SET polled_once = 1 WHERE id = ?", (search_id,)
+            )
+
+    def pending_jobs(self, search_id: str) -> list[JobRecord]:
+        """Return ``search_id``'s postings still awaiting judgement."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, board, board_job_id, title, company, company_url,"
+                " job_url, description, suitability, decision_reason, location,"
+                " date_posted, is_remote"
+                " FROM jobs WHERE search_id = ? AND judge_state = 'PENDING'"
+                " ORDER BY id",
+                (search_id,),
+            ).fetchall()
+        return [_job_record(row) for row in rows]
+
+    def pending_notifications(self, search_id: str) -> list[JobRecord]:
+        """Return ``search_id``'s suitable postings not yet notified."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, board, board_job_id, title, company, company_url,"
+                " job_url, description, suitability, decision_reason, location,"
+                " date_posted, is_remote"
+                " FROM jobs WHERE search_id = ? AND suitability = 'SUITABLE'"
+                " AND judge_state = 'JUDGED'"
+                " ORDER BY id",
+                (search_id,),
+            ).fetchall()
+        return [_job_record(row) for row in rows]
+
+    def mark_judged(
+        self,
+        search_id: str,
+        board: str,
+        board_job_id: str,
+        state: SuitabilityState,
+        reason: str | None = None,
+    ) -> None:
+        """Write a verdict and move ``(board, board_job_id)`` to ``JUDGED``.
+
+        Scoped to the full ``(search_id, board, board_job_id)`` primary
+        key: the same ``board_job_id`` on another board is a different
+        posting and is judged independently.
+        """
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE jobs SET suitability = ?, decision_reason = ?,"
+                " judge_state = 'JUDGED'"
+                " WHERE search_id = ? AND board = ? AND board_job_id = ?",
+                (state, reason, search_id, board, board_job_id),
+            )
+
+    def mark_notified(self, search_id: str, board: str, board_job_id: str) -> None:
+        """Move ``(board, board_job_id)`` to ``NOTIFIED`` (the send happened)."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE jobs SET judge_state = 'NOTIFIED'"
+                " WHERE search_id = ? AND board = ? AND board_job_id = ?"
+                " AND suitability = 'SUITABLE'",
+                (search_id, board, board_job_id),
             )

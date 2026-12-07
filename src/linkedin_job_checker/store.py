@@ -16,6 +16,12 @@ from linkedin_job_checker.parameters import SearchParameters
 #: Suitability verdicts a seen job can carry (LLM-judged).
 SuitabilityState = Literal["UNKNOWN", "SUITABLE", "NOT_SUITABLE"]
 
+#: Pipeline stage of one recorded posting: inserted but unjudged, judged
+#: (suitability written) but not notified, or already notified. Kept
+#: separate from ``suitability`` so the judge and notify loops can each
+#: select exactly the rows they still owe work on.
+JudgeState = Literal["PENDING", "JUDGED", "NOTIFIED"]
+
 
 @dataclass
 class Search:
@@ -40,7 +46,10 @@ class JobRecord:
     board: str
     board_job_id: str
     title: str
+    company: str
+    company_url: str
     job_url: str
+    description: str
     decision: SuitabilityState
     decision_reason: str | None
     location: str
@@ -133,16 +142,20 @@ class Store(Protocol):
         board_job_id: str,
         *,
         title: str = "",
+        company: str = "",
+        company_url: str = "",
         job_url: str = "",
+        description: str = "",
         location: str = "",
         date_posted: str = "",
         is_remote: bool | None = None,
     ) -> None:
         """Record ``board``/``board_job_id`` as seen (idempotent).
 
-        ``title``/``job_url`` populate the row for the audit API; they are
-        stored only when the row is new, so a later ``mark_seen`` never
-        clobbers a judged posting's data.
+        ``title``/``company``/``company_url``/``job_url``/``description``
+        populate the row for the audit API, the judge, and notification
+        formatting; they are stored only when the row is new, so a later
+        ``mark_seen`` never clobbers a judged posting's data.
         """
         ...
 
@@ -190,4 +203,32 @@ class Store(Protocol):
 
     def mark_polled(self, search_id: str) -> None:
         """Record that ``search_id`` completed a poll (idempotent)."""
+        ...
+
+    def pending_jobs(self, search_id: str) -> list[JobRecord]:
+        """Return ``search_id``'s postings still awaiting judgement (``PENDING``)."""
+        ...
+
+    def pending_notifications(self, search_id: str) -> list[JobRecord]:
+        """Return ``search_id``'s suitable postings not yet notified."""
+        ...
+
+    def mark_judged(
+        self,
+        search_id: str,
+        board: str,
+        board_job_id: str,
+        state: SuitabilityState,
+        reason: str | None = None,
+    ) -> None:
+        """Write a verdict and move ``(board, board_job_id)`` to ``JUDGED``.
+
+        Scoped to the full ``(search_id, board, board_job_id)`` key: the
+        same ``board_job_id`` on another board is a different posting and
+        is judged independently.
+        """
+        ...
+
+    def mark_notified(self, search_id: str, board: str, board_job_id: str) -> None:
+        """Move ``(board, board_job_id)`` to ``NOTIFIED`` (the send happened)."""
         ...

@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 
 from linkedin_job_checker.parameters import SearchParameters
-from linkedin_job_checker.scheduler import poll_one
+from linkedin_job_checker.scheduler import judge_pending, notify_pending, poll_one
 from linkedin_job_checker.scraper import JobPosting
 from linkedin_job_checker.sqlite_store import SqliteStore
 
@@ -122,7 +122,9 @@ def _poll(
     notifier: RecordingNotifier,
     search_id: str,
 ) -> None:
-    asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+    asyncio.run(poll_one(store, scraper, search_id))
+    asyncio.run(judge_pending(store, llm, [search_id]))
+    asyncio.run(notify_pending(store, notifier, [search_id]))
 
 
 def test_repoll_of_seeded_id_never_judges_or_notifies() -> None:

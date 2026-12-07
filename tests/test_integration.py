@@ -24,7 +24,7 @@ import pytest
 from linkedin_job_checker.models import TranslatedStructure
 from linkedin_job_checker.notify import format_notification
 from linkedin_job_checker.parameters import SearchParameters
-from linkedin_job_checker.scheduler import poll_one
+from linkedin_job_checker.scheduler import judge_pending, notify_pending, poll_one
 from linkedin_job_checker.scraper import JobPosting
 from linkedin_job_checker.searches import create_searches_from_criteria
 from linkedin_job_checker.sqlite_store import SqliteStore
@@ -134,7 +134,7 @@ def test_end_to_end_new_posting_notified() -> None:
     scraper.board = [
         _posting("java-41", "Java Engineer", "An older Java role already on the board.")
     ]
-    asyncio.run(poll_one(store, scraper, llm, bot, search_id, criteria_text))
+    asyncio.run(poll_one(store, scraper, search_id))
     assert store.has_polled(search_id) is True
     assert llm.judge_calls == []
     assert bot.sent == []
@@ -145,15 +145,22 @@ def test_end_to_end_new_posting_notified() -> None:
     assert scraper.calls[0].search_term == "engineer java"
     assert scraper.calls[0].is_remote is False
 
-    # A new job appears on the board; poll 2 judges it and notifies once.
+    # A new job appears on the board; poll 2 inserts it (no judge, no
+    # notify yet — those are separate stages driven explicitly).
     scraper.board = [
         _posting(
             "java-41", "Java Engineer", "An older Java role already on the board."
         ),
         _posting(),
     ]
-    asyncio.run(poll_one(store, scraper, llm, bot, search_id, criteria_text))
+    asyncio.run(poll_one(store, scraper, search_id))
+    assert llm.judge_calls == []
+    assert bot.sent == []
+
+    # The judge stage judges the pending posting; the notify stage sends it.
+    asyncio.run(judge_pending(store, llm, [search_id]))
     assert llm.judge_calls == [("Hybrid Java backend role in Cairo.", CRITERIA)]
+    asyncio.run(notify_pending(store, bot, [search_id]))
     assert bot.sent == [format_notification(_posting())]
 
     # The notification is the formatted posting: the job link first, then
@@ -165,7 +172,9 @@ def test_end_to_end_new_posting_notified() -> None:
 
     # Poll 3: same board, same posting. Dedup holds end to end — no
     # second judge call, no second notification.
-    asyncio.run(poll_one(store, scraper, llm, bot, search_id, criteria_text))
+    asyncio.run(poll_one(store, scraper, search_id))
+    asyncio.run(judge_pending(store, llm, [search_id]))
+    asyncio.run(notify_pending(store, bot, [search_id]))
     assert len(llm.judge_calls) == 1
     assert len(bot.sent) == 1
     assert store.is_seen(search_id, "linkedin", "java-42") is True

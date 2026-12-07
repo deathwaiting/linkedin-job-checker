@@ -179,5 +179,6 @@ def test_update_keywords_rejects_bad_input():
     # Nothing leaked into the row through any of the failed edits.
     search = store.list_searches()[0]
     assert search.params.search_term == "engineer"
-    assert search.params.hours_old is None
+    # The materialized default stays put (72-hour scrape window).
+    assert search.params.hours_old == 72
     assert search.params.site_name == ["linkedin"]

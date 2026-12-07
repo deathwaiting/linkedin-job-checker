@@ -141,4 +141,5 @@ def test_materialize_prefixes_seniority_and_passes_empty_lists(monkeypatch):
     assert params[0].is_remote is False
     assert params[0].job_type is None
     assert params[0].results_wanted == 15
-    assert params[0].hours_old is None
+    # The committed default pins the scrape window to recent postings.
+    assert params[0].hours_old == 72

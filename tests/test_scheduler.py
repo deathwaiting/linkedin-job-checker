@@ -1,4 +1,11 @@
-"""Tests for the poll scheduler: seeding, judging, notifying, and backoff."""
+"""Tests for the poll scheduler: seeding, judging, notifying, and backoff.
+
+The scheduler is now three stages — scrape (``poll_one`` / ``run``), judge
+(``judge_pending`` / ``judge_loop``), and notify (``notify_pending`` /
+``notify_loop``) — so each test drives the stages it cares about. Scrape-only
+tests call ``poll_one``; tests that pin judge/notify behaviour drive all three
+stages through the ``_poll`` helper, mirroring how ``main`` wires the loops.
+"""
 
 from __future__ import annotations
 
@@ -11,7 +18,13 @@ from linkedin_job_checker.config import Config
 from linkedin_job_checker.llm import LLMResponseError
 from linkedin_job_checker.notify import format_notification
 from linkedin_job_checker.parameters import SearchParameters
-from linkedin_job_checker.scheduler import _IDLE_SLEEP_SECONDS, poll_one, run
+from linkedin_job_checker.scheduler import (
+    _IDLE_SLEEP_SECONDS,
+    judge_pending,
+    notify_pending,
+    poll_one,
+    run,
+)
 from linkedin_job_checker.scraper import JobPosting, ScrapeRateLimited
 from linkedin_job_checker.searches import update_keywords
 from linkedin_job_checker.sqlite_store import SqliteStore
@@ -137,6 +150,19 @@ def _recording_sleep(sleeps: list[float]) -> Any:
     return sleep
 
 
+def _poll(
+    store: SqliteStore,
+    scraper: StubScraper,
+    llm: StubJudge,
+    notifier: StubNotifier,
+    search_id: str,
+) -> None:
+    """Run one scrape / judge / notify round for ``search_id``."""
+    asyncio.run(poll_one(store, scraper, search_id))
+    asyncio.run(judge_pending(store, llm, [search_id]))
+    asyncio.run(notify_pending(store, notifier, [search_id]))
+
+
 def test_new_posting_notifies_and_is_marked_seen():
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
@@ -145,7 +171,7 @@ def test_new_posting_notifies_and_is_marked_seen():
     llm = StubJudge((True, "matches the criteria"))
     notifier = StubNotifier()
 
-    asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+    _poll(store, scraper, llm, notifier, search_id)
 
     assert notifier.sent == [format_notification(_posting())]
     assert store.is_seen(search_id, "linkedin", "j-1") is True
@@ -160,7 +186,7 @@ def test_unsuitable_posting_is_not_notified():
     llm = StubJudge((False, "wrong stack"))
     notifier = StubNotifier()
 
-    asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+    _poll(store, scraper, llm, notifier, search_id)
 
     assert notifier.sent == []
     assert store.is_seen(search_id, "linkedin", "j-1") is True
@@ -174,7 +200,11 @@ def test_first_poll_seeds_silently():
     notifier = StubNotifier()
 
     assert store.has_polled(search_id) is False
-    asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+    asyncio.run(poll_one(store, scraper, search_id))
+    # Even after the judge + notify stages run, nothing is judged or sent:
+    # the seed poll only marks the board seen.
+    asyncio.run(judge_pending(store, llm, [search_id]))
+    asyncio.run(notify_pending(store, notifier, [search_id]))
 
     assert store.has_polled(search_id) is True
     assert store.is_seen(search_id, "linkedin", "j-1") is True
@@ -191,11 +221,12 @@ def test_first_poll_rate_limited_keeps_seeding_on_retry():
     notifier = StubNotifier()
 
     with pytest.raises(ScrapeRateLimited):
-        asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+        asyncio.run(poll_one(store, scraper, search_id))
 
     # The poll never completed, so the search still looks un-polled and
     # the retry seeds silently instead of notifying the whole board.
     assert store.has_polled(search_id) is False
+    asyncio.run(judge_pending(store, llm, [search_id]))
     assert llm.calls == []
     assert notifier.sent == []
 
@@ -204,12 +235,14 @@ def test_seen_posting_is_not_rejudged_or_renotified():
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
     store.mark_polled(search_id)
+    # j-1 was already seen and handled (marked judged with no verdict).
     store.mark_seen(search_id, "linkedin", "j-1")
+    store.mark_judged(search_id, "linkedin", "j-1", "UNKNOWN")
     scraper = StubScraper([_posting()])  # j-1, already seen
     llm = StubJudge()
     notifier = StubNotifier()
 
-    asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+    _poll(store, scraper, llm, notifier, search_id)
 
     assert llm.calls == []
     assert notifier.sent == []
@@ -223,18 +256,19 @@ def test_empty_description_falls_back_to_title_and_company():
     llm = StubJudge((True, "matches"))
     notifier = StubNotifier()
 
-    asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+    _poll(store, scraper, llm, notifier, search_id)
 
     # v1: no description fetch — the judge still gets title + company.
     assert llm.calls == [("Backend Engineer at Acme", CRITERIA)]
     assert notifier.sent == [format_notification(_posting(description=""))]
 
 
-def test_judge_failure_leaves_posting_unseen(caplog):
-    # Regression (LLM judge failure silently loses postings): a posting
-    # is marked seen only AFTER a successful judge. A judge that raises
-    # leaves it unseen, so the next poll judges and notifies it — it is
-    # never silently swallowed by the dedup table.
+def test_judge_failure_leaves_posting_pending(caplog):
+    # Regression (LLM judge failure silently loses postings): a posting is
+    # inserted as PENDING by the scrape stage, and a judge that raises
+    # leaves it PENDING — it is retried by the judge loop, never silently
+    # swallowed. It is seen (in the dedup table) but not yet judged, so it
+    # is neither notified nor re-scraped as new.
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
     store.mark_polled(search_id)  # an earlier poll seeded the board
@@ -243,30 +277,28 @@ def test_judge_failure_leaves_posting_unseen(caplog):
     notifier = StubNotifier()
 
     with caplog.at_level("WARNING"):
-        asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+        _poll(store, scraper, llm, notifier, search_id)
 
     # The judge failure was logged (with the posting id) and skipped —
-    # not raised — and the posting stays unseen for the next poll.
+    # not raised — and the posting stays pending for the next judge pass.
     assert "j-1" in caplog.text
     assert notifier.sent == []
-    assert store.is_seen(search_id, "linkedin", "j-1") is False  # not lost
+    assert store.is_seen(search_id, "linkedin", "j-1") is True  # inserted
+    assert [j.board_job_id for j in store.pending_jobs(search_id)] == ["j-1"]
 
     # The retry with a healthy judge judges and notifies it exactly once.
     retry_llm = StubJudge((True, "matches"))
-    asyncio.run(
-        poll_one(
-            store, StubScraper([_posting()]), retry_llm, notifier, search_id, CRITERIA
-        )
-    )
+    asyncio.run(judge_pending(store, retry_llm, [search_id]))
+    asyncio.run(notify_pending(store, notifier, [search_id]))
     assert retry_llm.calls == [("Go backend role", CRITERIA)]
     assert notifier.sent == [format_notification(_posting())]
 
 
 def test_judge_failure_skips_posting_but_notifies_rest_of_batch(caplog):
     # Regression (a judge failure aborts the whole batch): one posting's
-    # bad LLM response must not stop the rest of the poll. The failing
-    # posting is logged and skipped (stays unseen, retried next poll);
-    # the healthy one is judged and notified in the SAME poll.
+    # bad LLM response must not stop the rest of the batch. The failing
+    # posting is logged and skipped (stays pending, retried next pass);
+    # the healthy one is judged and notified in the same pass.
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
     store.mark_polled(search_id)
@@ -277,23 +309,20 @@ def test_judge_failure_skips_posting_but_notifies_rest_of_batch(caplog):
     notifier = StubNotifier()
 
     with caplog.at_level("WARNING"):
-        asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+        _poll(store, scraper, llm, notifier, search_id)
 
     # The failing posting was logged and skipped; the healthy one was
-    # judged and notified on the same poll.
+    # judged and notified on the same pass.
     assert "j-1" in caplog.text
     assert notifier.sent == [format_notification(good)]
-    assert store.is_seen(search_id, "linkedin", "j-1") is False  # retried later
+    assert store.is_seen(search_id, "linkedin", "j-1") is True  # inserted
     assert store.is_seen(search_id, "linkedin", "j-2") is True
+    assert [j.board_job_id for j in store.pending_jobs(search_id)] == ["j-1"]
 
-    # Next poll: j-2 is seen (skipped); j-1 is retried with a healthy
-    # judge and notified exactly once.
+    # Next pass: j-1 is retried with a healthy judge and notified once.
     retry_llm = StubJudge((True, "matches"))
-    asyncio.run(
-        poll_one(
-            store, StubScraper([bad, good]), retry_llm, notifier, search_id, CRITERIA
-        )
-    )
+    asyncio.run(judge_pending(store, retry_llm, [search_id]))
+    asyncio.run(notify_pending(store, notifier, [search_id]))
     assert retry_llm.calls == [("go role desc", CRITERIA)]
     assert notifier.sent == [format_notification(good), format_notification(bad)]
 
@@ -308,11 +337,13 @@ def test_empty_first_poll_does_not_count_as_seeded():
     llm = StubJudge()
     notifier = StubNotifier()
 
-    asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+    asyncio.run(poll_one(store, scraper, search_id))
 
     assert store.has_polled(search_id) is False  # empty poll: not seeded
 
-    asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+    asyncio.run(poll_one(store, scraper, search_id))
+    asyncio.run(judge_pending(store, llm, [search_id]))
+    asyncio.run(notify_pending(store, notifier, [search_id]))
 
     # The first non-empty poll seeds silently: no judge, no notify.
     assert store.has_polled(search_id) is True
@@ -332,10 +363,12 @@ def test_failing_first_scrape_does_not_count_as_seeded():
     notifier = StubNotifier()
 
     with pytest.raises(ValueError, match="jobspy exploded"):
-        asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+        asyncio.run(poll_one(store, scraper, search_id))
     assert store.has_polled(search_id) is False
 
-    asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+    asyncio.run(poll_one(store, scraper, search_id))
+    asyncio.run(judge_pending(store, llm, [search_id]))
+    asyncio.run(notify_pending(store, notifier, [search_id]))
 
     assert store.has_polled(search_id) is True
     assert llm.calls == []
@@ -343,13 +376,12 @@ def test_failing_first_scrape_does_not_count_as_seeded():
     assert store.is_seen(search_id, "linkedin", "j-1") is True
 
 
-def test_run_polls_jitters_and_notifies():
+def test_run_scrapes_jitters_and_inserts_pending():
     store = SqliteStore(":memory:", now_fn=lambda: 0.0)
     search_id = _seed_search(store)
     store.mark_polled(search_id)  # the seeding poll already happened
     scraper = StubScraper([_posting()])
-    llm = StubJudge((True, "matches"))
-    notifier = StubNotifier()
+    judge_wake = asyncio.Event()
     sleeps: list[float] = []
     stops = iter([True])  # stop after the first processed cycle
     start = 1_000.0
@@ -359,16 +391,16 @@ def test_run_polls_jitters_and_notifies():
             _config(),
             store,
             scraper,
-            llm,
-            notifier,
+            judge_wake,
             should_stop=lambda: next(stops),
             now_fn=lambda: start,
             sleep_fn=_recording_sleep(sleeps),
         )
     )
 
-    assert notifier.sent == [format_notification(_posting())]
-    assert llm.calls == [("Go backend role", CRITERIA)]
+    # The scrape inserted j-1 as pending and signalled the judge to wake.
+    assert [j.board_job_id for j in store.pending_jobs(search_id)] == ["j-1"]
+    assert judge_wake.is_set() is True
     # Rescheduled into the jitter window [start + 20*60, start + 45*60].
     assert store.get_next_poll_due(start) == []
     assert search_id in store.get_next_poll_due(start + 45 * 60)
@@ -381,8 +413,7 @@ def test_rate_limited_search_backs_off_exponentially_without_notify():
         ScrapeRateLimited("429 too many requests"),
         ScrapeRateLimited("rate limited"),
     )
-    llm = StubJudge()
-    notifier = StubNotifier()
+    judge_wake = asyncio.Event()
     sleeps: list[float] = []
     stops = iter([False, False, True])  # three cycles, stop after the third
     base = 20 * 60
@@ -396,16 +427,15 @@ def test_rate_limited_search_backs_off_exponentially_without_notify():
             _config(),
             store,
             scraper,
-            llm,
-            notifier,
+            judge_wake,
             should_stop=lambda: next(stops),
             now_fn=lambda: next(times),
             sleep_fn=_recording_sleep(sleeps),
         )
     )
 
-    assert llm.calls == []
-    assert notifier.sent == []
+    # Nothing was inserted, so the judge was never woken.
+    assert judge_wake.is_set() is False
     # Two consecutive rate limits: first backoff is one poll-min window,
     # the second doubles it — so the search is due only past start+4601.
     assert store.get_next_poll_due(start + 3 * base) == []
@@ -428,8 +458,7 @@ def test_failing_search_is_not_hot_retried(caplog):
     search_id = _seed_search(store)
     store.mark_polled(search_id)
     scraper = StubScraper(ValueError("jobspy exploded"), ValueError("jobspy exploded"))
-    llm = StubJudge()
-    notifier = StubNotifier()
+    judge_wake = asyncio.Event()
     sleeps: list[float] = []
     stops = iter([False, False, True])  # three cycles
     base = 20 * 60
@@ -444,8 +473,7 @@ def test_failing_search_is_not_hot_retried(caplog):
                 _config(),
                 store,
                 scraper,
-                llm,
-                notifier,
+                judge_wake,
                 should_stop=lambda: next(stops),
                 now_fn=lambda: next(times),
                 sleep_fn=_recording_sleep(sleeps),
@@ -472,8 +500,7 @@ def test_run_paces_scrapes_within_a_burst():
     store.mark_polled(a_id)
     store.mark_polled(b_id)
     scraper = PerSearchScraper({"go": [], "golang": []})
-    llm = StubJudge()
-    notifier = StubNotifier()
+    judge_wake = asyncio.Event()
     sleeps: list[float] = []
     stops = iter([True])  # stop after the first cycle
 
@@ -482,8 +509,7 @@ def test_run_paces_scrapes_within_a_burst():
             _config(),
             store,
             scraper,
-            llm,
-            notifier,
+            judge_wake,
             should_stop=lambda: next(stops),
             now_fn=lambda: 1_000.0,
             sleep_fn=_recording_sleep(sleeps),
@@ -497,7 +523,10 @@ def test_run_paces_scrapes_within_a_burst():
     assert _IDLE_SLEEP_SECONDS not in sleeps  # stopped before the idle sleep
 
 
-def test_llm_error_for_one_search_does_not_kill_the_loop(caplog):
+def test_judge_failure_for_one_search_does_not_kill_the_batch(caplog):
+    # One search's judge failure must not stop the others: the failing
+    # posting is logged and skipped (stays pending), while another search's
+    # healthy posting is judged and notified in the same pass.
     store = SqliteStore(":memory:", now_fn=lambda: 0.0)
     go_id = _seed_search(store)  # criteria "go roles in Egypt"
     java_criteria_id = store.upsert_criteria("java roles")
@@ -518,45 +547,36 @@ def test_llm_error_for_one_search_does_not_kill_the_loop(caplog):
         company_url="https://beta.example",
         description="java role desc",
     )
-    scraper = PerSearchScraper({"go": [go_posting], "java": [java_posting]})
+    asyncio.run(
+        poll_one(store, PerSearchScraper({"go": [go_posting]}), go_id)
+    )
+    asyncio.run(
+        poll_one(
+            store,
+            PerSearchScraper({"java": [java_posting]}),
+            java_id,
+        )
+    )
     # The judge raises LLMResponseError for the go posting but passes the
     # java posting through — proving one search's LLM failure neither
-    # crashes the loop nor blocks the other search.
+    # crashes the batch nor blocks the other search.
     llm = FlakyJudge(bad_description="go role desc")
     notifier = StubNotifier()
-    sleeps: list[float] = []
-    stops = iter([True])  # stop after the first processed cycle
 
     with caplog.at_level("WARNING"):
-        asyncio.run(
-            run(
-                _config(),
-                store,
-                scraper,
-                llm,
-                notifier,
-                should_stop=lambda: next(stops),
-                now_fn=lambda: 1_000.0,
-                sleep_fn=_recording_sleep(sleeps),
-            )
-        )
+        asyncio.run(judge_pending(store, llm, [go_id, java_id]))
+        asyncio.run(notify_pending(store, notifier, [go_id, java_id]))
 
     # The failing posting's judge error was logged (with its posting and
     # search ids) and skipped — not raised, and no other search affected.
     assert go_id in caplog.text
     assert "j-1" in caplog.text  # the go posting's board_job_id
     assert "LLMResponseError" in caplog.text
-    # Both searches were scraped; the healthy one judged and notified.
-    assert len(scraper.calls) == 2
+    # Both searches were judged; only the healthy one notified.
     assert len(llm.calls) == 2
     assert notifier.sent == [format_notification(java_posting)]
-    # Both searches completed their poll and were rescheduled with
-    # jitter — the failing posting alone did not back the search off
-    # (it is simply retried, unseen, on the next poll). Past the max
-    # jitter window, both are due again.
-    assert store.get_next_poll_due(1_000.0) == []
-    assert go_id in store.get_next_poll_due(1_000.0 + 45 * 60)
-    assert java_id in store.get_next_poll_due(1_000.0 + 45 * 60)
+    # The failing posting remains pending, awaiting a healthy re-judge.
+    assert [j.board_job_id for j in store.pending_jobs(go_id)] == ["j-1"]
 
 
 def test_keyword_edit_drives_next_scrape_without_renotifying():
@@ -569,9 +589,7 @@ def test_keyword_edit_drives_next_scrape_without_renotifying():
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)  # search_term "go"
     first = StubScraper([_posting("j-1")])
-    seed_llm = StubJudge()  # zero verdicts: any judge call fails the test
-    seed_notifier = StubNotifier()
-    asyncio.run(poll_one(store, first, seed_llm, seed_notifier, search_id, CRITERIA))
+    asyncio.run(poll_one(store, first, search_id))  # seed poll
     assert first.calls[0].search_term == "go"  # pre-edit scrape
 
     asyncio.run(update_keywords(store, search_id, "golang cairo remote"))
@@ -581,7 +599,9 @@ def test_keyword_edit_drives_next_scrape_without_renotifying():
     second = StubScraper([_posting("j-1"), _posting("j-2")])
     llm = StubJudge((True, "matches"))
     notifier = StubNotifier()
-    asyncio.run(poll_one(store, second, llm, notifier, search_id, CRITERIA))
+    asyncio.run(poll_one(store, second, search_id))
+    asyncio.run(judge_pending(store, llm, [search_id]))
+    asyncio.run(notify_pending(store, notifier, [search_id]))
 
     assert second.calls[0].search_term == "golang cairo remote"  # the edit applied
     assert llm.calls == [("Go backend role", CRITERIA)]  # j-2 only: j-1 skipped
@@ -591,37 +611,27 @@ def test_keyword_edit_drives_next_scrape_without_renotifying():
 
 
 def test_bot_send_error_does_not_kill_the_loop():
+    # The notification send failed, but the loop lives on: the posting was
+    # judged as suitable, and a failed send leaves it awaiting notification
+    # (still pending), so it is retried rather than hot-crashing. The
+    # posting is never re-judged: it is already JUDGED, just un-notified.
     store = SqliteStore(":memory:", now_fn=lambda: 0.0)
     search_id = _seed_search(store)
     store.mark_polled(search_id)
     scraper = StubScraper([_posting()])
     llm = StubJudge((True, "matches"))
     notifier = ExplodingNotifier(RuntimeError("telegram is down"))
-    sleeps: list[float] = []
-    stops = iter([True])
 
-    asyncio.run(
-        run(
-            _config(),
-            store,
-            scraper,
-            llm,
-            notifier,
-            should_stop=lambda: next(stops),
-            now_fn=lambda: 1_000.0,
-            sleep_fn=_recording_sleep(sleeps),
-        )
-    )
+    asyncio.run(poll_one(store, scraper, search_id))
+    asyncio.run(judge_pending(store, llm, [search_id]))
+    asyncio.run(notify_pending(store, notifier, [search_id]))
 
-    # The notification send failed, but the loop lived on: the posting
-    # was judged and marked seen before the send, so it can never be
-    # re-notified (at-most-once — that one message is lost). The search
-    # is backed off one poll window instead of staying due: no hot
-    # retry, and the next poll's already-seen check makes it a no-op.
+    # The send raised, but judge+notify survived: the posting is suitable,
+    # seen, and still awaiting notification (not re-judged, not lost).
     assert len(llm.calls) == 1
     assert store.is_seen(search_id, "linkedin", "j-1") is True
-    assert store.get_next_poll_due(1_000.0) == []
-    assert search_id in store.get_next_poll_due(1_000.0 + 20 * 60)
+    assert [j.board_job_id for j in store.pending_notifications(search_id)] == ["j-1"]
+    assert store.pending_jobs(search_id) == []
 
 
 def test_poll_one_persists_judge_reason(caplog):
@@ -632,13 +642,13 @@ def test_poll_one_persists_judge_reason(caplog):
     llm = StubJudge((False, "wrong stack"))
     notifier = StubNotifier()
     with caplog.at_level("INFO"):
-        asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+        _poll(store, scraper, llm, notifier, search_id)
     row = store.list_jobs(10, 0)[0]
     assert row.decision_reason == "wrong stack"
     assert row.decision == "NOT_SUITABLE"
 
 
-def test_poll_one_logs_scrape_and_verdict_counts(caplog):
+def test_poll_one_logs_scrape_and_judge(caplog):
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
     store.mark_polled(search_id)
@@ -646,18 +656,16 @@ def test_poll_one_logs_scrape_and_verdict_counts(caplog):
     llm = StubJudge((True, "matches"), (False, "no"))
     notifier = StubNotifier()
     with caplog.at_level("INFO"):
-        asyncio.run(poll_one(store, scraper, llm, notifier, search_id, CRITERIA))
+        _poll(store, scraper, llm, notifier, search_id)
     assert "returned 2 postings" in caplog.text
-    assert "accepted 1, rejected 1" in caplog.text
+    assert "inserted 2 new postings" in caplog.text
 
 
 def test_seed_poll_stores_title_and_link():
     store = SqliteStore(":memory:")
     search_id = _seed_search(store)
     scraper = StubScraper([_posting()])
-    asyncio.run(
-        poll_one(store, scraper, StubJudge(), StubNotifier(), search_id, CRITERIA)
-    )
+    asyncio.run(poll_one(store, scraper, search_id))
     row = store.list_jobs(10, 0)[0]
     assert row.title == "Backend Engineer"
     assert row.job_url == "https://jobs.example/1"
@@ -683,7 +691,7 @@ def test_poll_one_persists_location_date_and_remote():
     scraper = StubScraper([posting])
     llm = StubJudge((True, "matches"))
     notifier = StubNotifier()
-    asyncio.run(poll_one(store, scraper, llm, notifier, sid, CRITERIA))
+    _poll(store, scraper, llm, notifier, sid)
     row = store.list_jobs(10, 0)[0]
     assert row.location == "Cairo, Egypt"
     assert row.date_posted == "2026-12-01"

@@ -1,8 +1,11 @@
 """Process entry: wire config, store, LLM, bot, and scheduler together.
 
-Running this module starts two long-lived asyncio tasks: the aiogram
-dispatcher (Telegram command surface) and the poll scheduler
-(:func:`linkedin_job_checker.scheduler.run`).
+Running this module starts four concurrent asyncio tasks: the aiogram
+dispatcher (Telegram command surface), the scrape loop
+(:func:`linkedin_job_checker.scheduler.run`), and the event-driven judge
+and notify loops (:func:`~linkedin_job_checker.scheduler.judge_loop`,
+:func:`~linkedin_job_checker.scheduler.notify_loop`) that make up the
+three-stage pipeline.
 """
 
 from __future__ import annotations
@@ -21,7 +24,7 @@ from linkedin_job_checker.api import build_api
 from linkedin_job_checker.bot import build_bot
 from linkedin_job_checker.config import Config, load_config
 from linkedin_job_checker.llm import LLMClient
-from linkedin_job_checker.scheduler import run
+from linkedin_job_checker.scheduler import judge_loop, notify_loop, run
 from linkedin_job_checker.scraper import scrape
 from linkedin_job_checker.sqlite_store import SqliteStore
 from linkedin_job_checker.store import Store
@@ -108,16 +111,23 @@ def restagger_due(store: Store, now: float) -> None:
 
 
 async def _amain(config: Config, store: SqliteStore) -> None:
-    """Run the Telegram dispatcher and the poll loop concurrently."""
+    """Run the Telegram dispatcher and the three pipeline stages concurrently."""
     restagger_due(store, time.time())
     api_server = start_audit_api(store, config)
     llm = LLMClient(config)
     bot, dispatcher = build_bot(config, store, llm)
     notifier = TelegramNotifier(bot, store)
+    # The three-stage pipeline is coordinated by two events: the scrape
+    # loop signals ``judge_wake`` when it inserts new postings, and the
+    # judge loop signals ``notify_wake`` when it finishes judging.
+    judge_wake = asyncio.Event()
+    notify_wake = asyncio.Event()
     try:
         await asyncio.gather(
             dispatcher.start_polling(bot),
-            run(config, store, scrape, llm, notifier),
+            run(config, store, scrape, judge_wake),
+            judge_loop(store, llm, notify_wake, judge_wake=judge_wake),
+            notify_loop(store, notifier, notify_wake=notify_wake),
         )
     finally:
         if api_server is not None:

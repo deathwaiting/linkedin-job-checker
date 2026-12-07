@@ -1,0 +1,36 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Python: Run locally (debugpy)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "linkedin_job_checker.main",
+      "console": "integratedTerminal",
+      "justMyCode": false,
+      "envFile": "${workspaceFolder}/.env",
+      "env": {
+        "PYTHONPATH": "${workspaceFolder}/src",
+        "LOG_LEVEL": "DEBUG", 
+        "POLL_MIN_MINUTES":"1",
+        "POLL_MAX_MINUTES":"2"
+      }
+    },
+    {
+      "name": "Python: Attach to container (debugpy 5678)",
+      "type": "debugpy",
+      "request": "attach",
+      "connect": {
+        "host": "127.0.0.1",
+        "port": 5678
+      },
+      "pathMappings": [
+        {
+          "localRoot": "${workspaceFolder}/src",
+          "remoteRoot": "/app/src"
+        }
+      ],
+      "justMyCode": false
+    }
+  ]
+}

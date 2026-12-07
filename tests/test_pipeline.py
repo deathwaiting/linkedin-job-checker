@@ -1,0 +1,170 @@
+"""Tests for the three-stage pipeline's orchestration.
+
+The scrape loop inserts postings; the judge loop judges pending postings;
+the notify loop sends suitable ones. Each loop is driven by an
+``asyncio.Event`` so a scrape wakes the judge, and a judge wakes the
+notifier, with no fixed-interval idle polling.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from linkedin_job_checker.config import Config
+from linkedin_job_checker.parameters import SearchParameters
+from linkedin_job_checker.scheduler import judge_pending, notify_pending, poll_one, run
+from linkedin_job_checker.scraper import JobPosting
+from linkedin_job_checker.sqlite_store import SqliteStore
+
+CRITERIA = "go roles in Egypt"
+
+
+def _config() -> Config:
+    return Config(
+        telegram_bot_token="t",
+        openrouter_api_key="k",
+        poll_min_minutes=20,
+        poll_max_minutes=45,
+    )
+
+
+def _seed_search(store: SqliteStore) -> str:
+    criteria_id = store.upsert_criteria(CRITERIA)
+    return store.add_search(criteria_id, SearchParameters(["linkedin"], "go", "Cairo"))
+
+
+def _posting(job_id: str = "j-1", description: str = "Go backend role") -> JobPosting:
+    return JobPosting(
+        board="linkedin",
+        board_job_id=job_id,
+        title="Backend Engineer",
+        company="Acme",
+        job_url=f"https://jobs.example/{job_id}",
+        company_url="https://acme.example",
+        description=description,
+    )
+
+
+class Scraper:
+    def __init__(self, *results: Any) -> None:
+        self.calls: list[SearchParameters] = []
+        self._results = list(results)
+
+    async def __call__(self, params: SearchParameters) -> list[JobPosting]:
+        self.calls.append(params)
+        if not self._results:
+            return []
+        result = self._results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+class Judge:
+    def __init__(self, *verdicts: tuple[bool, str]) -> None:
+        self.calls: list[tuple[str, str]] = []
+        self._verdicts = list(verdicts)
+
+    async def judge(self, description: str, criteria: str) -> tuple[bool, str]:
+        self.calls.append((description, criteria))
+        if not self._verdicts:
+            raise AssertionError("unexpected judge call")
+        return self._verdicts.pop(0)
+
+
+class Notifier:
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    async def send(self, text: str) -> None:
+        self.sent.append(text)
+
+
+def test_poll_one_inserts_but_does_not_judge_or_notify():
+    store = SqliteStore(":memory:")
+    search_id = _seed_search(store)
+    store.mark_polled(search_id)  # seed already happened
+    scraper = Scraper([_posting()])
+
+    asyncio.run(poll_one(store, scraper, search_id))
+
+    # The scrape inserted the posting as pending, but judged nothing and
+    # sent nothing: those are separate stages now.
+    assert len(store.pending_jobs(search_id)) == 1
+
+
+def test_judge_pending_judges_and_writes_verdicts():
+    store = SqliteStore(":memory:")
+    search_id = _seed_search(store)
+    store.mark_polled(search_id)
+    store.mark_seen(
+        search_id, "linkedin", "j-1", title="Backend", company="Acme", job_url="u"
+    )
+    store.mark_seen(
+        search_id, "linkedin", "j-2", title="Dev", company="Beta", job_url="u"
+    )
+    judge = Judge((True, "matches"), (False, "no"))
+
+    asyncio.run(judge_pending(store, judge, [search_id]))
+
+    # Empty descriptions fall back to "title at company", matching the
+    # pre-split judge input.
+    assert judge.calls == [
+        ("Backend at Acme", CRITERIA),
+        ("Dev at Beta", CRITERIA),
+    ]
+    # Both moved out of pending; the suitable one is awaiting notification.
+    assert store.pending_jobs(search_id) == []
+    assert [j.board_job_id for j in store.pending_notifications(search_id)] == ["j-1"]
+
+
+def test_notify_pending_sends_suitable_only():
+    store = SqliteStore(":memory:")
+    search_id = _seed_search(store)
+    store.mark_polled(search_id)
+    store.mark_seen(search_id, "linkedin", "j-1", title="A", job_url="https://a")
+    store.mark_judged(search_id, "linkedin", "j-1", "SUITABLE", "matches")
+    notifier = Notifier()
+
+    asyncio.run(notify_pending(store, notifier, [search_id]))
+
+    assert len(notifier.sent) == 1
+    assert "https://a" in notifier.sent[0]
+    # No longer pending notification after the send.
+    assert store.pending_notifications(search_id) == []
+
+
+def test_run_scrape_loop_signals_wakeup_and_stops():
+    store = SqliteStore(":memory:", now_fn=lambda: 0.0)
+    search_id = _seed_search(store)
+    store.mark_polled(search_id)
+    scraper = Scraper([_posting()])
+
+    judge_wake = asyncio.Event()
+
+    class Sleeps:
+        def __init__(self) -> None:
+            self.values: list[float] = []
+
+        async def __call__(self, seconds: float) -> None:
+            self.values.append(seconds)
+
+    sleeps = Sleeps()
+    stops = iter([True])
+
+    asyncio.run(
+        run(
+            _config(),
+            store,
+            scraper,
+            judge_wake,
+            should_stop=lambda: next(stops),
+            now_fn=lambda: 1_000.0,
+            sleep_fn=sleeps,
+        )
+    )
+
+    # The scrape inserted j-1 as pending and signalled the judge to wake up.
+    assert store.is_seen(search_id, "linkedin", "j-1") is True
+    assert judge_wake.is_set() is True
