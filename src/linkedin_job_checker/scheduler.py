@@ -164,7 +164,7 @@ async def poll_one(
     cutoff = datetime.date.today() - datetime.timedelta(days=max_posting_age_days)
     postings = [p for p in fetched_postings if _posted_within(p.date_posted, cutoff)]
 
-    logger.info(
+    logger.debug(
         "filtered out %d old postings", len(fetched_postings) - len(postings)
     )
     inserted = 0
@@ -191,7 +191,7 @@ async def poll_one(
                 date_posted=posting.date_posted,
                 is_remote=posting.is_remote,
             )
-            store.mark_judged(search_id, posting.board, posting.board_job_id, "UNKNOWN")
+            store.mark_judged(search_id, posting.board, posting.board_job_id, "DUPLICATE")
             continue
         # New posting: mark_seen inserts the row already PENDING (schema
         # default), so it enters the judge queue without further marking.

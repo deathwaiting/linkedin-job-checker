@@ -14,7 +14,7 @@ from typing import Any, Literal, Protocol
 from linkedin_job_checker.parameters import SearchParameters
 
 #: Suitability verdicts a seen job can carry (LLM-judged).
-SuitabilityState = Literal["UNKNOWN", "SUITABLE", "NOT_SUITABLE"]
+SuitabilityState = Literal["UNKNOWN", "SUITABLE", "NOT_SUITABLE", "DUPLICATE"]
 
 #: Pipeline stage of one recorded posting: inserted but unjudged, judged
 #: (suitability written) but not notified, or already notified. Kept
