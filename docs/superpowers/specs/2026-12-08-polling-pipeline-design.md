@@ -15,11 +15,23 @@ fixed, configurable interval (default 30 s) instead of waiting for a
 signal. Accepted trade-off: a fresh posting can lag up to one interval
 before being judged/notified, where the event made it near-instant.
 
+Also fix (found during planning; the baseline is RED — 20 failed, 186
+passed): ``poll_one`` calls ``store.mark_judged(..., "PENDING")`` on
+every new posting, but the store's ``mark_judged`` takes a
+``SuitabilityState`` and forces ``judge_state = 'JUDGED'`` — a freshly
+inserted row leaves the judge queue (which selects
+``judge_state = 'PENDING'``) immediately, carrying an invalid
+``suitability = 'PENDING'``. Rows already default to
+``judge_state = 'PENDING'`` via the schema, so the call is both wrong
+and unnecessary: remove it. This predates the change above (it came in
+with the pipeline redesign) and blocks TDD for it.
+
 ## Goals / non-goals
 
 - Goals: no ``asyncio.Event`` anywhere in the pipeline; the three loops
   run forever until ``should_stop``; the judge/notify interval is
-  configurable via env (default 30 s); suite green.
+  configurable via env (default 30 s); suite green (after the baseline
+  fix above).
 - Non-goals: changing the scrape loop's jittered cadence (20–45 min per
   search), the dedup/judge/notify stage semantics, or the ``should_stop``
   test hooks. The in-flight uncommitted debug logging in
