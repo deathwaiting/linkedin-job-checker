@@ -165,7 +165,29 @@ async def poll_one(
     )
     inserted = 0
     for posting in postings:
+        if store.is_seen(search_id, posting.board, posting.board_job_id):
+            # Re-surfaces under this search: already recorded, leave its
+            # state (possibly judged/notified) untouched.
+            continue
         if store.is_seen_anywhere(posting.board, posting.board_job_id):
+            # Judged or notified under another (overlapping) search: skip
+            # it here, but record it for this search as a new row, marked
+            # JUDGED/UNKNOWN so the judge queue never picks it up and it
+            # is never re-notified — later polls skip it locally too.
+            store.mark_seen(
+                search_id,
+                posting.board,
+                posting.board_job_id,
+                title=posting.title,
+                company=posting.company,
+                company_url=posting.company_url,
+                job_url=posting.job_url,
+                description=posting.description,
+                location=posting.location,
+                date_posted=posting.date_posted,
+                is_remote=posting.is_remote,
+            )
+            store.mark_judged(search_id, posting.board, posting.board_job_id, "UNKNOWN")
             continue
         # New posting: mark_seen inserts the row already PENDING (schema
         # default), so it enters the judge queue without further marking.
