@@ -1,9 +1,9 @@
 """Tests for the three-stage pipeline's orchestration.
 
 The scrape loop inserts postings; the judge loop judges pending postings;
-the notify loop sends suitable ones. Each loop is driven by an
-``asyncio.Event`` so a scrape wakes the judge, and a judge wakes the
-notifier, with no fixed-interval idle polling.
+the notify loop sends suitable ones. The judge and notify loops poll the
+store on a fixed interval rather than waiting for a signal: each sweep
+runs immediately on startup, then after every interval.
 """
 
 from __future__ import annotations
@@ -13,7 +13,14 @@ from typing import Any
 
 from linkedin_job_checker.config import Config
 from linkedin_job_checker.parameters import SearchParameters
-from linkedin_job_checker.scheduler import judge_pending, notify_pending, poll_one, run
+from linkedin_job_checker.scheduler import (
+    judge_loop,
+    judge_pending,
+    notify_loop,
+    notify_pending,
+    poll_one,
+    run,
+)
 from linkedin_job_checker.scraper import JobPosting
 from linkedin_job_checker.sqlite_store import SqliteStore
 
@@ -132,19 +139,20 @@ def test_notify_pending_sends_suitable_only():
     assert store.pending_notifications(search_id) == []
 
 
-def test_run_scrape_loop_signals_wakeup_and_stops():
+class Sleeps:
+    """A ``sleep_fn`` that records durations instead of sleeping."""
+
+    def __init__(self) -> None:
+        self.values: list[float] = []
+
+    async def __call__(self, seconds: float) -> None:
+        self.values.append(seconds)
+
+
+def test_run_inserts_pending_and_stops():
     store = SqliteStore(":memory:", now_fn=lambda: 0.0)
     search_id = _seed_search(store)
     scraper = Scraper([_posting()])
-
-    judge_wake = asyncio.Event()
-
-    class Sleeps:
-        def __init__(self) -> None:
-            self.values: list[float] = []
-
-        async def __call__(self, seconds: float) -> None:
-            self.values.append(seconds)
 
     sleeps = Sleeps()
     stops = iter([True])
@@ -154,13 +162,145 @@ def test_run_scrape_loop_signals_wakeup_and_stops():
             _config(),
             store,
             scraper,
-            judge_wake,
             should_stop=lambda: next(stops),
             now_fn=lambda: 1_000.0,
             sleep_fn=sleeps,
         )
     )
 
-    # The scrape inserted j-1 as pending and signalled the judge to wake up.
+    # The scrape inserted j-1 as pending for the judge stage.
     assert store.is_seen(search_id, "linkedin", "j-1") is True
-    assert judge_wake.is_set() is True
+
+
+def test_judge_loop_sweeps_pending_without_waiting():
+    # A posting left PENDING by an earlier process is judged on the very
+    # first sweep — no waiting for an interval — then one interval sleep,
+    # then the stop check ends the loop.
+    store = SqliteStore(":memory:")
+    search_id = _seed_search(store)
+    store.mark_seen(
+        search_id, "linkedin", "j-1", title="Backend", company="Acme", job_url="u"
+    )
+    judge = Judge((True, "matches"))
+    sleeps = Sleeps()
+    stops = iter([False, True])
+
+    asyncio.run(
+        judge_loop(
+            store,
+            judge,
+            poll_seconds=30.0,
+            should_stop=lambda: next(stops),
+            sleep_fn=sleeps,
+        )
+    )
+
+    assert judge.calls == [("Backend at Acme", CRITERIA)]
+    assert store.pending_jobs(search_id) == []
+    assert sleeps.values == [30.0]
+
+
+def test_notify_loop_sends_without_waiting():
+    # A suitable, undelivered posting is sent on the very first sweep,
+    # then one interval sleep, then the stop check ends the loop.
+    store = SqliteStore(":memory:")
+    search_id = _seed_search(store)
+    store.mark_seen(
+        search_id,
+        "linkedin",
+        "j-1",
+        title="Backend Engineer",
+        company="Acme",
+        job_url="https://jobs.example/1",
+    )
+    store.mark_judged(search_id, "linkedin", "j-1", "SUITABLE", "matches")
+    notifier = Notifier()
+    sleeps = Sleeps()
+    stops = iter([False, True])
+
+    asyncio.run(
+        notify_loop(
+            store,
+            notifier,
+            poll_seconds=30.0,
+            should_stop=lambda: next(stops),
+            sleep_fn=sleeps,
+        )
+    )
+
+    assert len(notifier.sent) == 1
+    assert "https://jobs.example/1" in notifier.sent[0]
+    assert store.pending_notifications(search_id) == []
+    assert sleeps.values == [30.0]
+
+
+def test_loops_sweep_an_empty_store_cleanly():
+    # Before any search exists the loops sweep once, find nothing, and
+    # stop before the first sleep — no errors, no calls, no sleeps.
+    store = SqliteStore(":memory:")
+    judge = Judge()
+    notifier = Notifier()
+    sleeps = Sleeps()
+
+    asyncio.run(
+        judge_loop(
+            store,
+            judge,
+            poll_seconds=30.0,
+            should_stop=lambda: True,
+            sleep_fn=sleeps,
+        )
+    )
+    asyncio.run(
+        notify_loop(
+            store,
+            notifier,
+            poll_seconds=30.0,
+            should_stop=lambda: True,
+            sleep_fn=sleeps,
+        )
+    )
+
+    assert judge.calls == []
+    assert notifier.sent == []
+    assert sleeps.values == []
+
+
+def test_judge_loop_retries_failed_judges_next_sweep():
+    # An LLM failure mid-sweep is contained: the posting stays PENDING
+    # and the next sweep retries it — the loop itself lives on.
+    store = SqliteStore(":memory:")
+    search_id = _seed_search(store)
+    store.mark_seen(
+        search_id, "linkedin", "j-1", title="Backend", company="Acme", job_url="u"
+    )
+
+    class FlakyJudge:
+        """Raises on the first call; healthy afterwards."""
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        async def judge(self, description: str, criteria: str) -> tuple[bool, str]:
+            self.calls.append((description, criteria))
+            if len(self.calls) == 1:
+                raise RuntimeError("llm outage")
+            return (True, "matches")
+
+    judge = FlakyJudge()
+    sleeps = Sleeps()
+    stops = iter([False, False, True])
+
+    asyncio.run(
+        judge_loop(
+            store,
+            judge,
+            poll_seconds=30.0,
+            should_stop=lambda: next(stops),
+            sleep_fn=sleeps,
+        )
+    )
+
+    assert len(judge.calls) == 2  # the failing sweep 1 + the retry sweep 2
+    assert store.pending_jobs(search_id) == []
+    assert sleeps.values == [30.0, 30.0]

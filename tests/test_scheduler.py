@@ -328,7 +328,6 @@ def test_run_scrapes_jitters_and_inserts_pending():
     store = SqliteStore(":memory:", now_fn=lambda: 0.0)
     search_id = _seed_search(store)
     scraper = StubScraper([_posting()])
-    judge_wake = asyncio.Event()
     sleeps: list[float] = []
     stops = iter([True])  # stop after the first processed cycle
     start = 1_000.0
@@ -338,16 +337,14 @@ def test_run_scrapes_jitters_and_inserts_pending():
             _config(),
             store,
             scraper,
-            judge_wake,
             should_stop=lambda: next(stops),
             now_fn=lambda: start,
             sleep_fn=_recording_sleep(sleeps),
         )
     )
 
-    # The scrape inserted j-1 as pending and signalled the judge to wake.
+    # The scrape inserted j-1 as pending for the judge stage.
     assert [j.board_job_id for j in store.pending_jobs(search_id)] == ["j-1"]
-    assert judge_wake.is_set() is True
     # Rescheduled into the jitter window [start + 20*60, start + 45*60].
     assert store.get_next_poll_due(start) == []
     assert search_id in store.get_next_poll_due(start + 45 * 60)
@@ -360,7 +357,6 @@ def test_rate_limited_search_backs_off_exponentially_without_notify():
         ScrapeRateLimited("429 too many requests"),
         ScrapeRateLimited("rate limited"),
     )
-    judge_wake = asyncio.Event()
     sleeps: list[float] = []
     stops = iter([False, False, True])  # three cycles, stop after the third
     base = 20 * 60
@@ -374,15 +370,12 @@ def test_rate_limited_search_backs_off_exponentially_without_notify():
             _config(),
             store,
             scraper,
-            judge_wake,
             should_stop=lambda: next(stops),
             now_fn=lambda: next(times),
             sleep_fn=_recording_sleep(sleeps),
         )
     )
 
-    # Nothing was inserted, so the judge was never woken.
-    assert judge_wake.is_set() is False
     # Two consecutive rate limits: first backoff is one poll-min window,
     # the second doubles it — so the search is due only past start+4601.
     assert store.get_next_poll_due(start + 3 * base) == []
@@ -404,7 +397,6 @@ def test_failing_search_is_not_hot_retried(caplog):
     store = SqliteStore(":memory:", now_fn=lambda: 0.0)
     search_id = _seed_search(store)
     scraper = StubScraper(ValueError("jobspy exploded"), ValueError("jobspy exploded"))
-    judge_wake = asyncio.Event()
     sleeps: list[float] = []
     stops = iter([False, False, True])  # three cycles
     base = 20 * 60
@@ -419,7 +411,6 @@ def test_failing_search_is_not_hot_retried(caplog):
                 _config(),
                 store,
                 scraper,
-                judge_wake,
                 should_stop=lambda: next(stops),
                 now_fn=lambda: next(times),
                 sleep_fn=_recording_sleep(sleeps),
@@ -445,7 +436,6 @@ def test_run_paces_scrapes_within_a_burst():
         criteria_id, SearchParameters(["linkedin"], "golang", "Cairo")
     )
     scraper = PerSearchScraper({"go": [], "golang": []})
-    judge_wake = asyncio.Event()
     sleeps: list[float] = []
     stops = iter([True])  # stop after the first cycle
 
@@ -454,7 +444,6 @@ def test_run_paces_scrapes_within_a_burst():
             _config(),
             store,
             scraper,
-            judge_wake,
             should_stop=lambda: next(stops),
             now_fn=lambda: 1_000.0,
             sleep_fn=_recording_sleep(sleeps),
@@ -561,7 +550,6 @@ def test_run_forwards_configured_age_window(caplog):
         poll_max_minutes=45,
         max_posting_age_days=1,
     )
-    judge_wake = asyncio.Event()
     sleeps: list[float] = []
 
     with caplog.at_level("INFO"):
@@ -570,7 +558,6 @@ def test_run_forwards_configured_age_window(caplog):
                 cfg,
                 store,
                 scraper,
-                judge_wake,
                 should_stop=lambda: True,
                 now_fn=lambda: 1_000.0,
                 sleep_fn=_recording_sleep(sleeps),
@@ -579,7 +566,6 @@ def test_run_forwards_configured_age_window(caplog):
 
     assert "filtered out 1 old postings" in caplog.text
     assert store.pending_jobs(search_id) == []
-    assert judge_wake.is_set() is False  # nothing inserted: judge stays asleep
 
 
 def test_judge_failure_for_one_search_does_not_kill_the_batch(caplog):

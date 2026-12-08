@@ -5,18 +5,22 @@ every new posting into the store as ``PENDING`` (dedup against this
 search *and* every other, so overlapping searches never re-surface a
 job). :func:`run` is the long-lived scrape loop: it keeps every enabled
 search on its own jittered schedule, backs off exponentially on any
-failure (rate limit or otherwise), paces scrapes within a cycle, and
-signals :data:`judge_wake` whenever a poll inserted something.
+failure (rate limit or otherwise), and paces scrapes within a cycle.
 
 Stage 2 — **judge**: :func:`judge_pending` judges every ``PENDING``
 posting of the given searches (a per-posting judge failure stays
 ``PENDING`` and is retried on the next pass — never batch-fatal);
-:func:`judge_loop` runs it event-driven off :data:`judge_wake` and then
-signals :data:`notify_wake`.
+:func:`judge_loop` runs it as a polling loop, sweeping the store every
+``poll_seconds``.
 
 Stage 3 — **notify**: :func:`notify_pending` sends every suitable but
 undelivered posting (a failed send leaves it pending for the next
-pass); :func:`notify_loop` runs it event-driven off :data:`notify_wake`.
+pass); :func:`notify_loop` runs it as a polling loop on the same shape.
+
+All three loops run forever. The judge and notify stages poll on a
+fixed interval instead of waiting for a signal from the stage before
+them, so a freshly scraped posting reaches the user within at most one
+interval of being inserted.
 
 Flood containment is not a per-search "first poll" special case: the
 scrape stage drops postings older than the configured age window
@@ -225,14 +229,20 @@ async def judge_pending(
     abort the batch.
     """
     for search_id in search_ids:
+        logger.debug("judging pending postings for search %s", search_id)
         pending = store.pending_jobs(search_id)
         if not pending:
+            logger.debug("no pending postings for search %s", search_id)
             continue
         search = next(
             (s for s in store.list_searches() if s.id == search_id), None
         )
         if search is None:
+            logger.debug("search %s not found", search_id)
             continue
+        logger.debug(
+            "judging %d pending postings for search %s", len(pending), search_id
+        )
         criteria = store.get_criteria_text(search.criteria_id)
         for job in pending:
             try:
@@ -332,7 +342,6 @@ async def run(
     config: Config,
     store: Store,
     scraper: Scraper,
-    judge_wake: asyncio.Event,
     *,
     should_stop: Callable[[], bool] | None = None,
     now_fn: Callable[[], float] = time.time,
@@ -342,8 +351,7 @@ async def run(
 
     This is the first stage of the three-stage pipeline. Every cycle, each
     due search is polled once and then rescheduled with a random jitter in
-    ``[poll_min_minutes, poll_max_minutes]``. When a poll inserts new
-    postings, ``judge_wake`` is set so the judge stage runs promptly.
+    ``[poll_min_minutes, poll_max_minutes]``.
 
     A rate-limited search is *not* hot-retried: its ``next_poll_at`` is
     advanced by an exponentially growing backoff (one poll window,
@@ -359,17 +367,15 @@ async def run(
     failures: dict[str, int] = {}
     while True:
         now = now_fn()
-        inserted_any = False
         due = store.get_next_poll_due(now)
         for index, search_id in enumerate(due):
             try:
-                inserted = await poll_one(
+                await poll_one(
                     store,
                     scraper,
                     search_id,
                     max_posting_age_days=config.max_posting_age_days,
                 )
-                inserted_any = inserted_any or inserted > 0
             except ScrapeRateLimited:
                 failures[search_id] = failures.get(search_id, 0) + 1
                 store.touch_search(
@@ -392,8 +398,6 @@ async def run(
             # — but no pause after the cycle's last scrape either.
             if index < len(due) - 1:
                 await sleep_fn(_pace_seconds())
-        if inserted_any:
-            judge_wake.set()
         if should_stop is not None and should_stop():
             return
         await sleep_fn(_IDLE_SLEEP_SECONDS)
@@ -402,48 +406,49 @@ async def run(
 async def judge_loop(
     store: Store,
     llm: Judge,
-    notify_wake: asyncio.Event,
     *,
-    judge_wake: asyncio.Event,
+    poll_seconds: float,
     should_stop: Callable[[], bool] | None = None,
+    sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> None:
-    """Judge pending postings whenever the scrape loop signals ``judge_wake``.
+    """Judge pending postings on a fixed-interval polling loop.
 
-    The second stage. It blocks on ``judge_wake``; once set it judges every
-    ``PENDING`` posting across all searches, then sets ``notify_wake`` so
-    the notify stage runs when there is anything suitable to send. Judge
-    failures are contained per posting inside :func:`judge_pending` (they
-    stay ``PENDING`` and are retried next pass).
+    The second stage. Every sweep — immediately on startup, then every
+    ``poll_seconds`` — judges every ``PENDING`` posting across all
+    searches. The first sweep runs before any sleep, so a restart picks
+    up anything left pending without waiting an interval. Judge failures
+    are contained per posting inside :func:`judge_pending` (they stay
+    ``PENDING`` and are retried next sweep).
     """
     while True:
-        await judge_wake.wait()
-        judge_wake.clear()
         search_ids = [s.id for s in store.list_searches()]
+        logger.debug("searches to judge: %s", search_ids)
         await judge_pending(store, llm, search_ids)
-        notify_wake.set()
         if should_stop is not None and should_stop():
             return
+        await sleep_fn(poll_seconds)
 
 
 async def notify_loop(
     store: Store,
     bot: Notifier,
     *,
-    notify_wake: asyncio.Event,
+    poll_seconds: float,
     should_stop: Callable[[], bool] | None = None,
+    sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> None:
-    """Send suitable postings whenever the judge loop signals ``notify_wake``.
+    """Send suitable postings on a fixed-interval polling loop.
 
-    The third stage. It blocks on ``notify_wake``; once set it sends every
-    ``SUITABLE``-and-not-yet-notified posting across all searches, then
-    clears the event. Send failures are contained per posting inside
-    :func:`notify_pending` (they stay awaiting notification and are
-    retried next pass).
+    The third stage. Every sweep — immediately on startup, then every
+    ``poll_seconds`` — sends every ``SUITABLE``-and-not-yet-notified
+    posting across all searches. Send failures are contained per posting
+    inside :func:`notify_pending` (they stay awaiting notification and
+    are retried next sweep).
     """
     while True:
-        await notify_wake.wait()
-        notify_wake.clear()
         search_ids = [s.id for s in store.list_searches()]
+        logger.debug("searches to notify: %s", search_ids)
         await notify_pending(store, bot, search_ids)
         if should_stop is not None and should_stop():
             return
+        await sleep_fn(poll_seconds)

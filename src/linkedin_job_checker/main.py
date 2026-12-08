@@ -2,10 +2,12 @@
 
 Running this module starts four concurrent asyncio tasks: the aiogram
 dispatcher (Telegram command surface), the scrape loop
-(:func:`linkedin_job_checker.scheduler.run`), and the event-driven judge
-and notify loops (:func:`~linkedin_job_checker.scheduler.judge_loop`,
+(:func:`linkedin_job_checker.scheduler.run`), and the polling judge and
+notify loops (:func:`~linkedin_job_checker.scheduler.judge_loop`,
 :func:`~linkedin_job_checker.scheduler.notify_loop`) that make up the
-three-stage pipeline.
+three-stage pipeline. The judge and notify loops sweep the store every
+``STAGE_POLL_SECONDS`` (default 30) seconds instead of waiting for a
+signal.
 """
 
 from __future__ import annotations
@@ -117,17 +119,12 @@ async def _amain(config: Config, store: SqliteStore) -> None:
     llm = LLMClient(config)
     bot, dispatcher = build_bot(config, store, llm)
     notifier = TelegramNotifier(bot, store)
-    # The three-stage pipeline is coordinated by two events: the scrape
-    # loop signals ``judge_wake`` when it inserts new postings, and the
-    # judge loop signals ``notify_wake`` when it finishes judging.
-    judge_wake = asyncio.Event()
-    notify_wake = asyncio.Event()
     try:
         await asyncio.gather(
             dispatcher.start_polling(bot),
-            run(config, store, scrape, judge_wake),
-            judge_loop(store, llm, notify_wake, judge_wake=judge_wake),
-            notify_loop(store, notifier, notify_wake=notify_wake),
+            run(config, store, scrape),
+            judge_loop(store, llm, poll_seconds=config.stage_poll_seconds),
+            notify_loop(store, notifier, poll_seconds=config.stage_poll_seconds),
         )
     finally:
         if api_server is not None:
