@@ -167,7 +167,8 @@ async def poll_one(
     for posting in postings:
         if store.is_seen_anywhere(posting.board, posting.board_job_id):
             continue
-        # New posting: insert as PENDING for the judge stage.
+        # New posting: mark_seen inserts the row already PENDING (schema
+        # default), so it enters the judge queue without further marking.
         store.mark_seen(
             search_id,
             posting.board,
@@ -181,7 +182,6 @@ async def poll_one(
             date_posted=posting.date_posted,
             is_remote=posting.is_remote,
         )
-        store.mark_judged(search_id, posting.board, posting.board_job_id, "PENDING")
         inserted += 1
     if inserted:
         logger.info("search %s: inserted %d new postings", search_id, inserted)
