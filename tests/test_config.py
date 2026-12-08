@@ -95,3 +95,25 @@ def test_api_password_is_trimmed(monkeypatch):
     monkeypatch.setenv("API_PASSWORD", "  s3cret  ")
     cfg = load_config()
     assert cfg.api_password == "s3cret"
+
+
+def test_stage_poll_seconds_defaults_to_thirty(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    assert load_config().stage_poll_seconds == 30
+
+
+def test_stage_poll_seconds_env_override(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.setenv("STAGE_POLL_SECONDS", "15")
+    assert load_config().stage_poll_seconds == 15
+
+
+@pytest.mark.parametrize("bad", ["0", "-5"])
+def test_non_positive_stage_poll_seconds_raises(monkeypatch, bad):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.setenv("STAGE_POLL_SECONDS", bad)
+    with pytest.raises(ValueError, match="STAGE_POLL_SECONDS"):
+        load_config()

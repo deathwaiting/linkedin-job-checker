@@ -27,6 +27,9 @@ DEFAULT_STAGGER_SECONDS = 600
 #: Default posting-age window, in days (``POSTING_MAX_AGE_DAYS`` in env):
 #: postings older than this are filtered out at scrape time.
 DEFAULT_MAX_POSTING_AGE_DAYS = 3
+#: Default judge/notify poll interval, in seconds (``STAGE_POLL_SECONDS``
+#: in env): how often each polling loop sweeps the store.
+DEFAULT_STAGE_POLL_SECONDS = 30
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,7 @@ class Config:
     api_port: int = DEFAULT_API_PORT
     stagger_seconds: int = DEFAULT_STAGGER_SECONDS
     max_posting_age_days: int = DEFAULT_MAX_POSTING_AGE_DAYS
+    stage_poll_seconds: int = DEFAULT_STAGE_POLL_SECONDS
 
 
 def _read_str(name: str, default: str = "") -> str:
@@ -89,6 +93,13 @@ def load_config() -> Config:
             f"POLL_MAX_MINUTES ({poll_max_minutes})"
         )
 
+    stage_poll_seconds = _read_int("STAGE_POLL_SECONDS", DEFAULT_STAGE_POLL_SECONDS)
+    if stage_poll_seconds < 1:
+        raise ValueError(
+            f"STAGE_POLL_SECONDS ({stage_poll_seconds}) must be a positive "
+            "number of seconds"
+        )
+
     return Config(
         telegram_bot_token=telegram_bot_token,
         openrouter_api_key=openrouter_api_key,
@@ -106,4 +117,5 @@ def load_config() -> Config:
         max_posting_age_days=_read_int(
             "POSTING_MAX_AGE_DAYS", DEFAULT_MAX_POSTING_AGE_DAYS
         ),
+        stage_poll_seconds=stage_poll_seconds,
     )
