@@ -57,6 +57,7 @@ secrets the process exits immediately with a clear error.
 | `API_PASSWORD` | no | *(empty)* | Fixed password for the optional audit API. When empty, the API is not started. |
 | `API_PORT` | no | `8080` | Port for the audit API (only used when `API_PASSWORD` is set). |
 | `STAGGER_SECONDS` | no | `600` | Upper bound of the random delay applied to each search's first poll, spreading a batch out so it does not hit the boards back-to-back. |
+| `STAGE_POLL_SECONDS` | no | `30` | How often the judge and notify loops sweep the store for pending work, in seconds. Startup fails on a non-positive value. |
 | `LOG_LEVEL` | no | `INFO` | Root logger level (a stdlib level name, e.g. `DEBUG`, `INFO`, `WARNING`, `ERROR`); unrecognised values fall back to `INFO`. |
 
 Recognized boards: `linkedin`, `indeed`, `bayt`, `zip_recruiter`,

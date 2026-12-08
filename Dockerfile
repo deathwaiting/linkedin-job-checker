@@ -44,7 +44,8 @@ ENV TELEGRAM_BOT_TOKEN="" \
     DB_PATH="/data/jobs.db" \
     API_PASSWORD="" \
     API_PORT="8080" \
-    STAGGER_SECONDS="600"
+    STAGGER_SECONDS="600" \
+    STAGE_POLL_SECONDS="30"
 
 VOLUME /data
 
