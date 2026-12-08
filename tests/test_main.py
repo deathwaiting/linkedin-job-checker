@@ -69,13 +69,14 @@ class _StubStore:
         self.restagger_calls.append(now)
 
 
-def _config(api_password="", api_port=8080):
+def _config(api_password="", api_port=8080, api_username="admin"):
     from linkedin_job_checker.config import Config
 
     return Config(
         telegram_bot_token="t",
         openrouter_api_key="k",
         api_password=api_password,
+        api_username=api_username,
         api_port=api_port,
     )
 
@@ -85,8 +86,8 @@ def test_start_audit_api_disabled_when_build_returns_none():
 
     calls: list = []
 
-    def fake_build(store, password, port):
-        calls.append((password, port))
+    def fake_build(store, username, password, port):
+        calls.append((username, password, port))
         return None
 
     server = start_audit_api(
@@ -95,7 +96,8 @@ def test_start_audit_api_disabled_when_build_returns_none():
     assert server is None
     # The empty-password decision is delegated to build_api (the real one
     # returns None for an empty password); no server is started either way.
-    assert calls == [("", 8080)]
+    # The tuple pins the argument order: username, then password, then port.
+    assert calls == [("admin", "", 8080)]
 
 
 def test_start_audit_api_runs_server_when_password_set():
@@ -103,14 +105,15 @@ def test_start_audit_api_runs_server_when_password_set():
 
     fake = _StubServer()
 
-    def fake_build(store, password, port):
+    def fake_build(store, username, password, port):
+        assert username == "boss"
         assert password == "s3cret"
         assert port == 9090
         return fake
 
     server = start_audit_api(
         _StubStore(),
-        _config(api_password="s3cret", api_port=9090),
+        _config(api_password="s3cret", api_port=9090, api_username="boss"),
         build_api_fn=fake_build,
     )
     assert server is fake

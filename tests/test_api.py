@@ -1,4 +1,6 @@
+import base64
 import json
+import urllib.error
 from urllib.request import Request, urlopen
 
 from linkedin_job_checker.api import build_api
@@ -6,40 +8,125 @@ from linkedin_job_checker.parameters import SearchParameters
 from linkedin_job_checker.sqlite_store import SqliteStore
 
 
-def _start(store, password="s3cret", port=0):
-    server = build_api(store, password, port)
+def _basic(username: str, password: str) -> str:
+    raw = base64.b64encode(f"{username}:{password}".encode())
+    return "Basic " + raw.decode("ascii")
+
+
+def _start(store, username="admin", password="s3cret", port=0):
+    server = build_api(store, username, password, port)
     thread = __import__("threading").Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server
 
 
-def _get(server, path, password="s3cret"):
+def _get(server, path, username="admin", password="s3cret"):
     req = Request(
         f"http://{server.server_address[0]}:{server.server_address[1]}{path}",
-        headers={"X-API-Key": password},
+        headers={"Authorization": _basic(username, password)},
     )
     with urlopen(req, timeout=5) as resp:
         return resp.status, json.loads(resp.read())
 
 
+def _status(server, path, username="admin", password="s3cret"):
+    req = Request(
+        f"http://{server.server_address[0]}:{server.server_address[1]}{path}",
+        headers={"Authorization": _basic(username, password)},
+    )
+    try:
+        with urlopen(req, timeout=5) as resp:
+            return resp.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
 def test_no_password_means_no_server():
     store = SqliteStore(":memory:")
-    assert build_api(store, "", 8080) is None
+    assert build_api(store, "admin", "", 8080) is None
 
 
-def test_requires_correct_api_key():
+def test_missing_credentials_returns_401_with_basic_challenge():
     store = SqliteStore(":memory:")
     server = _start(store)
     try:
-        req = Request(f"http://localhost:{server.server_address[1]}/jobs")
-        import urllib.error
-
+        # Hit a non-/jobs path on purpose: the auth challenge must fire on
+        # ANY path, and the WWW-Authenticate header is what makes browsers
+        # (desktop and mobile) show their native login popup.
+        req = Request(f"http://localhost:{server.server_address[1]}/")
         try:
             urlopen(req, timeout=5)
         except urllib.error.HTTPError as e:
             assert e.code == 401
+            challenge = e.headers["WWW-Authenticate"]
+            assert challenge.startswith("Basic ")
+            assert "admin" in challenge
         else:
             raise AssertionError("expected 401")
+    finally:
+        server.shutdown()
+
+
+def test_wrong_username_or_password_returns_401():
+    store = SqliteStore(":memory:")
+    server = _start(store)
+    try:
+        assert _status(server, "/jobs", "wrong", "s3cret") == 401
+        assert _status(server, "/jobs", "admin", "wrong") == 401
+        assert _status(server, "/jobs", "admin", "s3cret") == 200
+    finally:
+        server.shutdown()
+
+
+def test_custom_username_rejects_default():
+    store = SqliteStore(":memory:")
+    server = _start(store, username="boss")
+    try:
+        assert _status(server, "/jobs", "boss", "s3cret") == 200
+        assert _status(server, "/jobs", "admin", "s3cret") == 401
+    finally:
+        server.shutdown()
+
+
+def test_password_containing_colon_authenticates():
+    store = SqliteStore(":memory:")
+    server = _start(store, password="s3:cret")
+    try:
+        assert _status(server, "/jobs", "admin", "s3:cret") == 200
+    finally:
+        server.shutdown()
+
+
+def test_non_ascii_password_round_trips():
+    store = SqliteStore(":memory:")
+    server = _start(store, password="pässwörd")
+    try:
+        assert _status(server, "/jobs", "admin", "pässwörd") == 200
+        assert _status(server, "/jobs", "admin", "pässwördx") == 401
+    finally:
+        server.shutdown()
+
+
+def test_malformed_authorization_returns_401():
+    store = SqliteStore(":memory:")
+    server = _start(store)
+    try:
+        base = f"http://localhost:{server.server_address[1]}/jobs"
+        for header in [
+            "Basic !!!not-base64!!!",          # non-alphabet garbage
+            "Basic YQ",                         # valid alphabet, bad padding
+            "Basic " + base64.b64encode(b"nocolonhere").decode(),
+            "Bearer whatever",                  # wrong scheme
+            "",                                 # empty value
+        ]:
+            req = Request(base, headers={"Authorization": header})
+            try:
+                urlopen(req, timeout=5)
+            except urllib.error.HTTPError as e:
+                assert e.code == 401, header
+                assert e.headers["WWW-Authenticate"].startswith("Basic ")
+            else:
+                raise AssertionError(f"expected 401 for {header!r}")
     finally:
         server.shutdown()
 

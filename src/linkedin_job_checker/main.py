@@ -90,7 +90,9 @@ def start_audit_api(
     store: Store,
     config: Config,
     *,
-    build_api_fn: Callable[[Store, str, int], ThreadingHTTPServer | None] = build_api,
+    build_api_fn: Callable[
+        [Store, str, str, int], ThreadingHTTPServer | None
+    ] = build_api,
 ) -> ThreadingHTTPServer | None:
     """Start the audit API in a daemon thread, or ``None`` when disabled.
 
@@ -99,7 +101,9 @@ def start_audit_api(
     ``serve_forever`` in its own thread and returned so the caller can shut
     it down on exit.
     """
-    server = build_api_fn(store, config.api_password, config.api_port)
+    server = build_api_fn(
+        store, config.api_username, config.api_password, config.api_port
+    )
     if server is None:
         return None
     thread = threading.Thread(target=server.serve_forever, daemon=True)
