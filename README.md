@@ -55,6 +55,7 @@ secrets the process exits immediately with a clear error.
 | `POLL_MAX_MINUTES` | no | `45` | Upper bound. Startup fails if the minimum exceeds the maximum. |
 | `DB_PATH` | no | `data/jobs.db` (`/data/jobs.db` in the image) | SQLite state file. |
 | `API_PASSWORD` | no | *(empty)* | Fixed password for the optional audit API. When empty, the API is not started. |
+| `API_USERNAME` | no | `admin` | Username for the audit API's HTTP Basic auth. |
 | `API_PORT` | no | `8080` | Port for the audit API (only used when `API_PASSWORD` is set). |
 | `STAGGER_SECONDS` | no | `600` | Upper bound of the random delay applied to each search's first poll, spreading a batch out so it does not hit the boards back-to-back. |
 | `STAGE_POLL_SECONDS` | no | `30` | How often the judge and notify loops sweep the store for pending work, in seconds. Startup fails on a non-positive value. |
@@ -81,11 +82,16 @@ enabled only when `API_PASSWORD` is set; without it, no listener starts.
 
 ```
 GET /jobs?limit=50&offset=0
-X-API-Key: <API_PASSWORD>
+
+curl -u admin:$API_PASSWORD http://localhost:8080/jobs
 ```
 
-- **Auth** — the `X-API-Key` header must match `API_PASSWORD`, compared in
-  constant time. A missing or wrong key returns `401`.
+- **Auth** — HTTP Basic: username `API_USERNAME` (default `admin`), password
+  `API_PASSWORD`, compared in constant time. Missing or wrong credentials
+  return `401` with a `WWW-Authenticate: Basic` challenge, so any browser —
+  desktop or mobile — shows its native login popup (the username appears in
+  the dialog text) and keeps the credentials for the session. Opening any
+  URL on the port triggers the challenge.
 - **Response** — `{ "jobs": [ { "id", "title", "link", "decision",
   "decision_reason", "fetched_at", "location", "date_posted",
   "is_remote" } ], "total": N }`, sorted by `id` descending

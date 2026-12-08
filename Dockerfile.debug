@@ -39,6 +39,7 @@ ENV TELEGRAM_BOT_TOKEN="" \
     POLL_MIN_MINUTES="20" \
     POLL_MAX_MINUTES="45" \
     DB_PATH="/data/jobs.db" \
+    API_USERNAME="admin" \
     API_PASSWORD="" \
     API_PORT="8080" \
     STAGGER_SECONDS="600" \
