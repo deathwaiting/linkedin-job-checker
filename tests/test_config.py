@@ -97,6 +97,26 @@ def test_api_password_is_trimmed(monkeypatch):
     assert cfg.api_password == "s3cret"
 
 
+def test_api_username_defaults_to_admin(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    assert load_config().api_username == "admin"
+
+
+def test_api_username_env_override(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.setenv("API_USERNAME", "boss")
+    assert load_config().api_username == "boss"
+
+
+def test_api_username_blank_falls_back_to_default(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.setenv("API_USERNAME", "   ")
+    assert load_config().api_username == "admin"
+
+
 def test_stage_poll_seconds_defaults_to_thirty(monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")

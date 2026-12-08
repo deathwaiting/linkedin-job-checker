@@ -21,6 +21,7 @@ DEFAULT_POLL_MAX_MINUTES = 45
 #: Default SQLite database path (``DB_PATH`` in env).
 DEFAULT_DB_PATH = "data/jobs.db"
 #: Default HTTP port for the optional jobs API (``API_PORT`` in env).
+DEFAULT_API_USERNAME = "admin"
 DEFAULT_API_PORT = 8080
 #: Default first-poll stagger window, in seconds (``STAGGER_SECONDS`` in env).
 DEFAULT_STAGGER_SECONDS = 600
@@ -45,6 +46,7 @@ class Config:
     poll_max_minutes: int = DEFAULT_POLL_MAX_MINUTES
     db_path: str = DEFAULT_DB_PATH
     api_password: str = ""
+    api_username: str = DEFAULT_API_USERNAME
     api_port: int = DEFAULT_API_PORT
     stagger_seconds: int = DEFAULT_STAGGER_SECONDS
     max_posting_age_days: int = DEFAULT_MAX_POSTING_AGE_DAYS
@@ -112,6 +114,7 @@ def load_config() -> Config:
         poll_max_minutes=poll_max_minutes,
         db_path=_read_str("DB_PATH", DEFAULT_DB_PATH),
         api_password=_read_str("API_PASSWORD"),
+        api_username=_read_str("API_USERNAME", DEFAULT_API_USERNAME),
         api_port=_read_int("API_PORT", DEFAULT_API_PORT),
         stagger_seconds=_read_int("STAGGER_SECONDS", DEFAULT_STAGGER_SECONDS),
         max_posting_age_days=_read_int(
